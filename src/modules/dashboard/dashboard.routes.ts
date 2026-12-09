@@ -60,6 +60,18 @@ export async function dashboardRoutes(app: FastifyInstance) {
                     predictedIncome: { type: 'number' },
                     predictedExpense: { type: 'number' },
                     predictedBalance: { type: 'number' },
+                    next6Months: {
+                      type: 'array',
+                      items: {
+                        type: 'object',
+                        properties: {
+                          month: { type: 'string' },
+                          predictedIncome: { type: 'number' },
+                          predictedExpense: { type: 'number' },
+                          predictedBalance: { type: 'number' },
+                        },
+                      },
+                    },
                   },
                 },
                 categoryBreakdown: {

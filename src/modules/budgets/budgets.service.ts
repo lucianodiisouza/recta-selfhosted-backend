@@ -1,7 +1,8 @@
+import { notInvoicePaymentSql } from '../transactions/invoice-payment.js';
 import { Prisma } from '../../generated/prisma/client.js';
 import { prisma } from '../../shared/db/prisma.js';
 import { NotFoundError, BadRequestError } from '../../shared/errors/index.js';
-import { parseMonthFilter } from '../../shared/utils/pagination.js';
+import { monthRange, periodDateFilter } from '../../shared/utils/calendar-range.js';
 import { CategoryType, GENERAL_BUDGET_CATEGORY, getCategoriesByType, getCategoryColor } from '../../shared/enums/index.js';
 import { isCustomCategoryName, toCustomCategoryId } from '../../shared/utils/categoryHelpers.js';
 import type {
@@ -173,20 +174,15 @@ export async function deleteBudget(budgetId: string) {
 export async function getBudgetSummary(query: BudgetSummaryQuery) {
   const { householdId, month, startDate, endDate } = query;
 
-  // Build date filter
-  let dateFilter: { gte?: Date; lte?: Date } | undefined;
-  if (month) {
-    const { start, end } = parseMonthFilter(month);
-    dateFilter = { gte: start, lte: end };
-  } else if (startDate || endDate) {
-    dateFilter = {};
-    if (startDate) dateFilter.gte = startDate;
-    if (endDate) dateFilter.lte = endDate;
+  const dateFilter = periodDateFilter(month, startDate, endDate);
+
+  if (!householdId) {
+    throw new BadRequestError('householdId is required');
   }
 
-  // Get all budgets for the household
+  // Budgets of the requested month (all of them when only a date range is given)
   const budgets = await prisma.budget.findMany({
-    where: { householdId },
+    where: { householdId, ...(month && { month: monthRange(month).gte }) },
   });
 
   // Resolve colors for custom categories (batch)
@@ -205,58 +201,53 @@ export async function getBudgetSummary(query: BudgetSummaryQuery) {
     return getCategoryColor(categoryName as any);
   }
 
-  // Get spending for each budget category
-  const budgetSummaries = await Promise.all(
-    budgets.map(async (budget: { categoryName: string; monthlyLimit: Prisma.Decimal; month: Date; type: string; id: string; householdId: string; createdAt: Date; updatedAt: Date }) => {
-      let spending: number;
+  // Spending of the period in one grouped query (instead of one query per budget):
+  // |amount| summed per (category, type). A category budget takes its category across types;
+  // the GENERAL pseudo-budget takes every transaction of its type. Card purchases count; their
+  // invoice payment would count them twice (fdbk #170).
+  const spendingGroups = budgets.length
+    ? await prisma.$queryRaw<Array<{ categoryName: string | null; type: string; total: string }>>`
+        SELECT "category_name" AS "categoryName", "type"::text AS "type", SUM(ABS("amount"))::text AS "total"
+        FROM "transactions"
+        WHERE "household_id" = ${householdId}::uuid
+          AND ${notInvoicePaymentSql()}
+          ${dateFilter?.gte ? Prisma.sql`AND "date" >= ${dateFilter.gte}` : Prisma.empty}
+          ${dateFilter?.lt ? Prisma.sql`AND "date" < ${dateFilter.lt}` : Prisma.empty}
+          ${dateFilter?.lte ? Prisma.sql`AND "date" <= ${dateFilter.lte}` : Prisma.empty}
+        GROUP BY 1, 2
+      `
+    : [];
+  const spendingByCategory = new Map<string, number>();
+  const spendingByType = new Map<string, number>();
+  for (const g of spendingGroups) {
+    const total = Number(g.total);
+    if (g.categoryName !== null) {
+      spendingByCategory.set(g.categoryName, (spendingByCategory.get(g.categoryName) ?? 0) + total);
+    }
+    spendingByType.set(g.type, (spendingByType.get(g.type) ?? 0) + total);
+  }
 
-      if (budget.categoryName === GENERAL_BUDGET_CATEGORY) {
-        // General pseudo-budget represents the total spending/income of the period.
-        const totalWhere: Prisma.TransactionWhereInput = {
-          householdId,
-          type: budget.type as CategoryType,
-          ...(dateFilter && { date: dateFilter }),
-        };
-        const totalTransactions = await prisma.transaction.findMany({
-          where: totalWhere,
-          select: { amount: true },
-        });
-        spending = totalTransactions.reduce((sum: number, t: { amount: Prisma.Decimal }) => {
-          return sum + Math.abs(t.amount.toNumber());
-        }, 0);
-      } else {
-        const where: Prisma.TransactionWhereInput = {
-          householdId,
-          categoryName: budget.categoryName,
-          ...(dateFilter && { date: dateFilter }),
-        };
+  const budgetSummaries = budgets.map((budget) => {
+    const spending =
+      budget.categoryName === GENERAL_BUDGET_CATEGORY
+        ? (spendingByType.get(budget.type) ?? 0)
+        : (spendingByCategory.get(budget.categoryName) ?? 0);
 
-        const transactions = await prisma.transaction.findMany({
-          where,
-          select: { amount: true },
-        });
+    const limit = budget.monthlyLimit.toNumber();
+    const remaining = limit - spending;
+    const percentage = limit > 0 ? (spending / limit) * 100 : 0;
 
-        spending = transactions.reduce((sum: number, t: { amount: Prisma.Decimal }) => {
-          return sum + Math.abs(t.amount.toNumber());
-        }, 0);
-      }
-
-      const limit = budget.monthlyLimit.toNumber();
-      const remaining = limit - spending;
-      const percentage = limit > 0 ? (spending / limit) * 100 : 0;
-
-      return {
-        budgetId: budget.id,
-        categoryName: budget.categoryName,
-        categoryColor: categoryColor(budget.categoryName),
-        monthlyLimit: limit,
-        spending,
-        remaining,
-        percentage: Math.round(percentage * 100) / 100,
-        isOverBudget: spending > limit,
-      };
-    })
-  );
+    return {
+      budgetId: budget.id,
+      categoryName: budget.categoryName,
+      categoryColor: categoryColor(budget.categoryName),
+      monthlyLimit: limit,
+      spending,
+      remaining,
+      percentage: Math.round(percentage * 100) / 100,
+      isOverBudget: spending > limit,
+    };
+  });
 
   return {
     budgets: budgetSummaries,

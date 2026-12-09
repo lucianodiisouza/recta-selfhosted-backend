@@ -1,10 +1,9 @@
 import type { FastifyInstance } from 'fastify';
-import { authMiddleware, getAuthUser } from '../../shared/middleware/auth.middleware.js';
+import { authMiddleware } from '../../shared/middleware/auth.middleware.js';
 import {
   requireHouseholdMember,
   requireEditor,
   ensurePersonalHousehold,
-  getUserByFirebaseUid,
 } from '../../shared/middleware/authorization.middleware.js';
 import {
   CategoryName,
@@ -117,7 +116,7 @@ export async function categoryRoutes(app: FastifyInstance) {
       tags: ['Categories'],
       security: [{ bearerAuth: [] }],
       params: { type: 'object', required: ['id'], properties: { id: { type: 'string' } } },
-      response: { 200: { type: 'object', properties: { success: { type: 'boolean' }, data: { type: 'object' } } } },
+      response: { 200: { type: 'object', properties: { success: { type: 'boolean' }, data: { type: 'object', additionalProperties: true } } } },
     },
   }, async (request, reply) => {
     const { id } = request.params;
@@ -177,7 +176,7 @@ export async function categoryRoutes(app: FastifyInstance) {
         },
         required: ['name', 'type'],
       },
-      response: { 200: { type: 'object', properties: { success: { type: 'boolean' }, data: { type: 'object' } } } },
+      response: { 200: { type: 'object', properties: { success: { type: 'boolean' }, data: { type: 'object', additionalProperties: true } } } },
     },
   }, async (request, reply) => {
     const body = createCategorySchema.parse(request.body);
@@ -209,14 +208,12 @@ export async function categoryRoutes(app: FastifyInstance) {
       security: [{ bearerAuth: [] }],
       params: { type: 'object', required: ['categoryId'], properties: { categoryId: { type: 'string', format: 'uuid' } } },
       body: { type: 'object', properties: { name: { type: 'string' }, icon: { type: 'string', nullable: true }, color: { type: 'string', nullable: true } } },
-      response: { 200: { type: 'object', properties: { success: { type: 'boolean' }, data: { type: 'object' } } } },
+      response: { 200: { type: 'object', properties: { success: { type: 'boolean' }, data: { type: 'object', additionalProperties: true } } } },
     },
   }, async (request, reply) => {
     const { categoryId } = categoryIdParamSchema.parse(request.params);
     const body = updateCategorySchema.parse(request.body);
 
-    const authUser = getAuthUser(request);
-    const user = await getUserByFirebaseUid(authUser.uid, authUser.email);
     const cat = await prisma.category.findFirst({ where: { id: categoryId }, select: { householdId: true } });
     if (!cat) throw new NotFoundError('Category');
     await requireEditor(request, cat.householdId);

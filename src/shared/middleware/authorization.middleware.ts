@@ -1,9 +1,10 @@
 import type { FastifyRequest } from 'fastify';
 import type { HouseholdRole, Prisma } from '../../generated/prisma/client.js';
 import { prisma } from '../db/prisma.js';
-import { ForbiddenError, NotFoundError, InsufficientRoleError } from '../errors/index.js';
+import { ForbiddenError, NotFoundError, InsufficientRoleError, EmailNotVerifiedError } from '../errors/index.js';
 import { getAuthUser } from './auth.middleware.js';
 import * as householdsService from '../../modules/households/households.service.js';
+import { forgetUserRef, getCachedUserRef, rememberUserRef, type CachedUserRef } from '../services/user-ref-cache.js';
 
 /**
  * Household membership context
@@ -35,9 +36,11 @@ function hasRoleLevel(userRole: HouseholdRole, requiredRole: HouseholdRole): boo
 /**
  * Get user's database record from Firebase UID
  * Creates user if doesn't exist (for first login)
- * Handles case where user exists with same email but different firebaseUid
+ * Handles case where user exists with same email but different firebaseUid: the existing row is
+ * only adopted when the token proves the email (email_verified), otherwise anyone able to get a
+ * token for an unverified address could take over that user's data.
  */
-export async function getUserByFirebaseUid(firebaseUid: string, email: string) {
+export async function getUserByFirebaseUid(firebaseUid: string, email: string, emailVerified: boolean) {
   // Validate email - must be a non-empty string
   if (!email || email.trim() === '') {
     throw new Error('Email is required to create user');
@@ -51,6 +54,7 @@ export async function getUserByFirebaseUid(firebaseUid: string, email: string) {
   });
 
   if (user) {
+    rememberUserRef(firebaseUid, user);
     return user;
   }
 
@@ -61,24 +65,54 @@ export async function getUserByFirebaseUid(firebaseUid: string, email: string) {
   });
 
   if (existingUserByEmail) {
+    if (!emailVerified) {
+      // Verifying the email (then signing in again) relinks the account
+      throw new EmailNotVerifiedError();
+    }
     // Update the existing user's firebaseUid to match current Firebase auth
     // This handles cases where Firebase UID changed or was updated
     user = await prisma.user.update({
       where: { id: existingUserByEmail.id },
       data: { firebaseUid },
     });
+    // The previous uid no longer maps to this row.
+    forgetUserRef(user.id);
+    rememberUserRef(firebaseUid, user);
     return user;
   }
 
-  // User doesn't exist, create new one
-  user = await prisma.user.create({
-    data: {
-      firebaseUid,
-      email: trimmedEmail,
-    },
-  });
+  // User doesn't exist, create new one. A fresh sign-in fires several requests at
+  // once; when a parallel one wins the insert, read the row it created.
+  try {
+    user = await prisma.user.create({
+      data: {
+        firebaseUid,
+        email: trimmedEmail,
+      },
+    });
+  } catch (error) {
+    const raced =
+      typeof error === 'object' && error !== null && (error as { code?: string }).code === 'P2002';
+    if (!raced) throw error;
+    const winner = await prisma.user.findUnique({ where: { firebaseUid } });
+    if (!winner) throw error;
+    user = winner;
+  }
 
+  rememberUserRef(firebaseUid, user);
   return user;
+}
+
+/**
+ * The caller's user id/email, from the short-lived uid cache when possible (see
+ * user-ref-cache.ts), otherwise via getUserByFirebaseUid (which also creates/relinks the row).
+ */
+export async function getCurrentUserRef(request: FastifyRequest): Promise<CachedUserRef> {
+  const authUser = getAuthUser(request);
+  const cached = getCachedUserRef(authUser.uid);
+  if (cached) return cached;
+  const user = await getUserByFirebaseUid(authUser.uid, authUser.email, authUser.emailVerified);
+  return { id: user.id, email: user.email };
 }
 
 /**
@@ -118,28 +152,23 @@ export async function requireHouseholdMember(
   request: FastifyRequest,
   householdId: string
 ): Promise<HouseholdMembership> {
-  const authUser = getAuthUser(request);
-  const user = await getUserByFirebaseUid(authUser.uid, authUser.email);
+  const user = await getCurrentUserRef(request);
 
-  // Verify household exists
+  // Membership is always read fresh (never cached), so role changes apply immediately.
+  const membership = await getHouseholdMembership(user.id, householdId);
+  if (membership) {
+    return membership;
+  }
+
+  // Not a member: same answers as before, only computed on this (rare) path.
   const household = await prisma.household.findUnique({
     where: { id: householdId },
     select: { id: true },
   });
-
   if (!household) {
-    // Return generic "not found" to prevent enumeration
     throw new NotFoundError('Household');
   }
-
-  // Check membership
-  const membership = await getHouseholdMembership(user.id, householdId);
-  if (!membership) {
-    // Return generic "access denied" - don't reveal if household exists
-    throw new ForbiddenError();
-  }
-
-  return membership;
+  throw new ForbiddenError();
 }
 
 /**
@@ -218,8 +247,7 @@ export async function getUserHouseholds(userId: string) {
  * Returns the household ID
  */
 export async function ensurePersonalHousehold(request: FastifyRequest): Promise<string> {
-  const authUser = getAuthUser(request);
-  const user = await getUserByFirebaseUid(authUser.uid, authUser.email);
+  const user = await getCurrentUserRef(request);
 
   const household = await householdsService.getOrCreatePersonalHousehold(user.id, user.email);
   return household.id;

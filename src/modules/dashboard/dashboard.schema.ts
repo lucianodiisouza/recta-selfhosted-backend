@@ -27,10 +27,18 @@ export interface DashboardTrend {
   expenseTrend: 'up' | 'down' | 'stable';
 }
 
+export interface ForecastMonthItem {
+  month: string;
+  predictedIncome: number;
+  predictedExpense: number;
+  predictedBalance: number;
+}
+
 export interface DashboardForecast {
   predictedIncome: number;
   predictedExpense: number;
   predictedBalance: number;
+  next6Months: ForecastMonthItem[];
 }
 
 export interface CategoryBreakdown {

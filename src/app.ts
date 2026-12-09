@@ -1,11 +1,21 @@
 import Fastify, { type FastifyInstance } from 'fastify';
+import compress from '@fastify/compress';
 import cors from '@fastify/cors';
 import helmet from '@fastify/helmet';
 import rateLimit from '@fastify/rate-limit';
+import { rateLimitKey } from './shared/http/rate-limit-key.js';
+import { registerRequestLogging } from './shared/http/request-log.js';
+import { registerEmptyJsonBodyParser } from './shared/http/empty-json-body.js';
 import swagger from '@fastify/swagger';
 import swaggerUi from '@fastify/swagger-ui';
 
 import { env, isProduction } from './shared/config/env.js';
+import { isOriginAllowed, isPublicCorsPath } from './shared/http/cors-origin.js';
+import { MCP_RATE_LIMIT_KEY_PREFIX } from './shared/http/rate-limit-key.js';
+import { isInternalCall } from './shared/http/internal-call.js';
+import { mcpAccessGuard } from './shared/middleware/auth.middleware.js';
+import { CLIENT_TELEMETRY_HEADERS, formatClientTag, parseClientInfo } from './shared/http/client-telemetry.js';
+import { API_VERSION, MIN_CLIENT_VERSION } from './shared/config/version.js';
 import { initializeFirebase } from './shared/config/firebase.js';
 import { connectDatabase, disconnectDatabase } from './shared/db/prisma.js';
 import { runMigrations } from './shared/db/migrations.js';
@@ -24,6 +34,9 @@ import { recurringTransactionRoutes } from './modules/recurring-transactions/ind
 import { feedbackRoutes } from './modules/feedback/index.js';
 import { notificationRoutes } from './modules/notifications/index.js';
 import { dashboardRoutes } from './modules/dashboard/index.js';
+import { insightsRoutes } from './modules/insights/index.js';
+import { oauthPlugin } from './modules/oauth/index.js';
+import { mcpRoutes } from './modules/mcp/index.js';
 
 /**
  * Build the Fastify application
@@ -45,6 +58,17 @@ export async function buildApp(): Promise<FastifyInstance> {
           },
     },
     trustProxy: true,
+    // One line per failed/slow request instead of two per request (see request-log.ts).
+    disableRequestLogging: true,
+  });
+
+  registerRequestLogging(app);
+  registerEmptyJsonBodyParser(app);
+
+  // Tag every request log line with the client, e.g. "ios/1.0.0(7)".
+  app.setChildLoggerFactory((logger, bindings, opts, rawReq) => {
+    const client = formatClientTag(parseClientInfo(rawReq.headers));
+    return logger.child(client ? { ...bindings, client } : bindings, opts);
   });
 
   console.log('✅ Fastify instance created');
@@ -65,6 +89,8 @@ export async function buildApp(): Promise<FastifyInstance> {
             status: { type: 'string', example: 'ok' },
             timestamp: { type: 'string', format: 'date-time' },
             uptime: { type: 'number', description: 'Server uptime in seconds' },
+            apiVersion: { type: 'string', description: 'API contract version (see ADR-0003)', example: '1.0.0' },
+            minClientVersion: { type: 'string', description: 'Minimum supported client app version', example: '1.0.0' },
           },
         },
       },
@@ -74,6 +100,8 @@ export async function buildApp(): Promise<FastifyInstance> {
       status: 'ok',
       timestamp: new Date().toISOString(),
       uptime: process.uptime(),
+      apiVersion: API_VERSION,
+      minClientVersion: MIN_CLIENT_VERSION,
     });
   });
   console.log('✅ Health check endpoint registered at /health');
@@ -81,6 +109,15 @@ export async function buildApp(): Promise<FastifyInstance> {
   // ============================================================================
   // PLUGINS
   // ============================================================================
+
+  // Response compression (gzip/br, negotiated by Accept-Encoding). URLSession, OkHttp and
+  // browsers decode it transparently. Small bodies stay uncompressed (not worth the CPU).
+  // Registered before every other route so they all get the onSend hook.
+  await app.register(compress, {
+    global: true,
+    threshold: 1024,
+    encodings: ['br', 'gzip'],
+  });
 
   // Swagger/OpenAPI Documentation
   await app.register(swagger, {
@@ -121,6 +158,7 @@ export async function buildApp(): Promise<FastifyInstance> {
         { name: 'Savings Goals', description: 'Savings goal endpoints' },
         { name: 'Recurring Transactions', description: 'Recurring transaction endpoints' },
         { name: 'Feedback', description: 'User feedback endpoints' },
+        ...(env.MCP_ENABLED ? [{ name: 'OAuth', description: 'OAuth server for remote MCP connections' }] : []),
       ],
     },
   });
@@ -168,60 +206,34 @@ export async function buildApp(): Promise<FastifyInstance> {
   });
 
   // CORS
-  // Allow localhost (any port) and any domain containing "recta.app"
-  await app.register(cors, {
-    origin: (origin, callback) => {
-      // Allow requests with no origin (like mobile apps or curl requests)
-      if (!origin) {
-        if (isProduction) {
-          console.log('[CORS] Allowing request with no origin');
-        }
+  // The app's own rules (recta.app origins, with credentials) everywhere, except the OAuth
+  // discovery/token endpoints and /mcp, which any origin may call without credentials
+  // (browser-based MCP clients). See isPublicCorsPath.
+  const appCors = {
+    origin: (origin: string | undefined, callback: (err: Error | null, allow: boolean) => void) => {
+      if (isOriginAllowed(origin, { isProduction, allowedOrigins: env.ALLOWED_ORIGINS })) {
         callback(null, true);
         return;
       }
-      
-      // Allow localhost (any protocol, any port)
-      if (origin.includes('localhost') || origin.includes('127.0.0.1')) {
-        if (isProduction) {
-          console.log(`[CORS] Allowing localhost origin: ${origin}`);
-        }
-        callback(null, true);
-        return;
-      }
-      
-      // Allow any domain containing "recta.app"
-      if (origin.includes('recta.app')) {
-        if (isProduction) {
-          console.log(`[CORS] Allowing recta.app origin: ${origin}`);
-        }
-        callback(null, true);
-        return;
-      }
-      
-      // In development, allow all origins
-      if (!isProduction) {
-        callback(null, true);
-        return;
-      }
-      
-      // In production, check ALLOWED_ORIGINS env var for additional origins
-      const allowedOrigins = env.ALLOWED_ORIGINS;
-      if (allowedOrigins) {
-        const allowedList = allowedOrigins.split(',').map(o => o.trim()).filter(Boolean);
-        if (allowedList.includes(origin)) {
-          console.log(`[CORS] Allowing origin from ALLOWED_ORIGINS: ${origin}`);
-          callback(null, true);
-          return;
-        }
-      }
-      
-      // Reject if none of the above conditions match
       console.warn(`[CORS] Rejecting origin: ${origin}`);
-      callback(new Error('Not allowed by CORS'), false);
+      callback(null, false);
     },
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', ...CLIENT_TELEMETRY_HEADERS],
+  };
+  const publicCors = {
+    origin: '*',
+    credentials: false,
+    methods: ['GET', 'POST', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'Accept', 'Mcp-Protocol-Version', 'Mcp-Session-Id', 'Last-Event-ID'],
+    exposedHeaders: ['WWW-Authenticate', 'Mcp-Session-Id'],
+    maxAge: 86400,
+  };
+  await app.register(cors, {
+    delegator: (request, callback) => {
+      callback(null, env.MCP_ENABLED && isPublicCorsPath(request.url) ? publicCors : appCors);
+    },
   });
 
   // Security headers
@@ -238,12 +250,13 @@ export async function buildApp(): Promise<FastifyInstance> {
 
   // Rate limiting
   await app.register(rateLimit, {
-    max: env.RATE_LIMIT_MAX,
     timeWindow: env.RATE_LIMIT_WINDOW_MS,
-    keyGenerator: (request) => {
-      // Use Firebase UID if available, otherwise IP
-      return request.authUser?.uid || request.ip;
-    },
+    // Per user when the request carries a token, per IP otherwise (see rateLimitKey)
+    keyGenerator: (request) => rateLimitKey(request.headers.authorization, request.ip),
+    // Remote MCP connections get their own bucket size (see rateLimitKey).
+    max: (_request, key) => (key.startsWith(MCP_RATE_LIMIT_KEY_PREFIX) ? env.MCP_RATE_LIMIT_MAX : env.RATE_LIMIT_MAX),
+    // The MCP tools call the API through app.inject(): the outer /mcp request already counted.
+    allowList: (request) => isInternalCall(request),
   });
 
   // ============================================================================
@@ -251,6 +264,10 @@ export async function buildApp(): Promise<FastifyInstance> {
   // ============================================================================
 
   app.setErrorHandler(errorHandler);
+
+  // Remote MCP tokens: route blocklist and read-only rule, before body validation and also on
+  // routes without authMiddleware (/auth/*). See mcpAccessGuard.
+  app.addHook('onRequest', mcpAccessGuard);
 
   // Protect Swagger endpoints (UI and JSON spec) with basic auth if configured
   if (env.SWAGGER_USERNAME && env.SWAGGER_PASSWORD) {
@@ -302,6 +319,15 @@ export async function buildApp(): Promise<FastifyInstance> {
   await app.register(feedbackRoutes, { prefix: '/feedback' });
   await app.register(notificationRoutes, { prefix: '/notifications' });
   await app.register(dashboardRoutes, { prefix: '/dashboard' });
+  await app.register(insightsRoutes, { prefix: '/insights' });
+
+  // Remote MCP (EPIC-MCP), off unless MCP_ENABLED: none of these routes exist otherwise.
+  if (env.MCP_ENABLED) {
+    // OAuth server: /.well-known/oauth-* discovery and /oauth/*.
+    await app.register(oauthPlugin);
+    // MCP endpoint: POST /mcp (GET/DELETE answer 405).
+    await app.register(mcpRoutes);
+  }
 
   return app;
 }
@@ -341,9 +367,12 @@ export async function startServer(): Promise<void> {
     // Initialize services AFTER server is listening (non-blocking)
     // This allows health check to work even if these fail
     setImmediate(async () => {
-      // Run migrations automatically in production or when FIRST_RUN=true
-      // This ensures new migrations are applied on every deploy
-      const shouldRunMigrations = isProduction || process.env.FIRST_RUN === 'true';
+      // Run migrations automatically in production or when FIRST_RUN=true (self-host default).
+      // `--skip-migrations` or MIGRATE_ON_BOOT=false skips it: the official Railway deploy applies
+      // them in the pre-deploy step (railway.json -> npm run db:deploy:safe) before this starts.
+      const shouldRunMigrations =
+        !process.argv.includes('--skip-migrations') &&
+        (env.MIGRATE_ON_BOOT ?? (isProduction || process.env.FIRST_RUN === 'true'));
       
       if (shouldRunMigrations) {
         try {

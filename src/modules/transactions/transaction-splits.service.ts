@@ -1,4 +1,3 @@
-import { Prisma } from '../../generated/prisma/client.js';
 import { prisma } from '../../shared/db/prisma.js';
 import { NotFoundError, BadRequestError, ForbiddenError } from '../../shared/errors/index.js';
 import type { UpdateTransactionSplitInput } from './transaction-splits.schema.js';

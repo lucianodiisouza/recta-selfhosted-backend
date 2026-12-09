@@ -110,6 +110,27 @@ export class ConflictError extends AppError {
   }
 }
 
+/** 409: the invited email already belongs to a member of the household (code for client i18n) */
+export class HouseholdMemberExistsError extends AppError {
+  constructor(message: string = 'User is already a member of this household') {
+    super(message, 409, 'HOUSEHOLD_MEMBER_EXISTS');
+  }
+}
+
+/** 409: the email already has a live pending invite for the household (code for client i18n) */
+export class HouseholdInvitePendingError extends AppError {
+  constructor(message: string = 'User already has a pending invite for this household') {
+    super(message, 409, 'HOUSEHOLD_INVITE_PENDING');
+  }
+}
+
+/** 400: the household reached its member limit (code for client i18n) */
+export class HouseholdFullError extends AppError {
+  constructor(message: string = 'Household member limit reached') {
+    super(message, 400, 'HOUSEHOLD_FULL');
+  }
+}
+
 // ============================================================================
 // RATE LIMIT ERRORS (429)
 // ============================================================================

@@ -1,7 +1,7 @@
 import { Prisma } from '../../generated/prisma/client.js';
 import { prisma } from '../../shared/db/prisma.js';
 import { NotFoundError, BadRequestError } from '../../shared/errors/index.js';
-import { getCategoryColor, getCategoriesByType, CategoryType, AccountType, TransactionType } from '../../shared/enums/index.js';
+import { getCategoriesByType, CategoryType, AccountType, TransactionType } from '../../shared/enums/index.js';
 import { isCustomCategoryName, toCustomCategoryId } from '../../shared/utils/categoryHelpers.js';
 import { updateBalanceForNormalTransaction, recalculateCreditCardLimit } from '../../shared/services/balance.service.js';
 import type {
@@ -11,12 +11,14 @@ import type {
   ExecuteRecurringTransactionInput,
 } from './recurring-transactions.schema.js';
 
+export type RecurrenceFrequencyValue = 'DAILY' | 'WEEKLY' | 'BIWEEKLY' | 'MONTHLY' | 'YEARLY';
+
 /**
  * Calculate next run date based on frequency
  */
-function calculateNextRunDate(
+export function calculateNextRunDate(
   currentDate: Date,
-  frequency: 'DAILY' | 'WEEKLY' | 'BIWEEKLY' | 'MONTHLY' | 'YEARLY'
+  frequency: RecurrenceFrequencyValue
 ): Date {
   const next = new Date(currentDate);
 
@@ -379,7 +381,14 @@ export async function deleteRecurringTransaction(
 export async function executeRecurringTransaction(
   recurringId: string,
   householdId: string,
-  input: ExecuteRecurringTransactionInput = {}
+  input: ExecuteRecurringTransactionInput = {},
+  options: {
+    /**
+     * Skip the card available-limit recalculation; the caller (the daily job) recalculates
+     * each touched card once after its batch instead of once per recurrence.
+     */
+    deferCardLimitRecalculation?: boolean;
+  } = {}
 ) {
   const recurring = await prisma.recurringTransaction.findFirst({
     where: { id: recurringId, householdId, isActive: true },
@@ -447,15 +456,18 @@ export async function executeRecurringTransaction(
       
       // Use centralized balance update function to ensure consistency
       await updateBalanceForNormalTransaction(tx, recurring.accountId, balanceChange);
-      
-      // Recalculate credit card limit if it's a credit card
-      if (recurring.account.type === AccountType.CREDIT) {
-        await recalculateCreditCardLimit(tx, recurring.accountId);
-      }
     }
 
-    // Calculate and update next run date
-    const nextRunAt = calculateNextRunDate(transactionDate, recurring.frequency);
+    // Paid or not, the occurrence consumes the card limit
+    if (recurring.account?.type === AccountType.CREDIT && !options.deferCardLimitRecalculation) {
+      await recalculateCreditCardLimit(tx, recurring.accountId);
+    }
+
+    // Calculate and update next run date. Launching an occurrence early ("paguei a luz no dia 5,
+    // vence dia 10") keeps the schedule: the next run counts from the due date, not from the day it
+    // was launched. The daily job always passes today >= nextRunAt, so it is unaffected.
+    const scheduleBase = transactionDate > recurring.nextRunAt ? transactionDate : recurring.nextRunAt;
+    const nextRunAt = calculateNextRunDate(scheduleBase, recurring.frequency);
 
     // Update lastRunDate and nextRunAt
     await tx.recurringTransaction.update({

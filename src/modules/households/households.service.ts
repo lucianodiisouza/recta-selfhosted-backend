@@ -1,9 +1,15 @@
 import type { HouseholdRole } from '../../generated/prisma/client.js';
 import { Prisma } from '../../generated/prisma/client.js';
 import { prisma } from '../../shared/db/prisma.js';
-import { NotFoundError, ConflictError, BadRequestError } from '../../shared/errors/index.js';
+import {
+  NotFoundError,
+  ConflictError,
+  BadRequestError,
+  HouseholdMemberExistsError,
+  HouseholdInvitePendingError,
+  HouseholdFullError,
+} from '../../shared/errors/index.js';
 import type { CreateHouseholdInput, UpdateHouseholdInput, InviteMemberInput } from './households.schema.js';
-import { CategoryName, CategoryType, getDefaultCategoriesByType, getCategoryColor } from '../../shared/enums/index.js';
 
 /**
  * Create a new household with the creator as OWNER
@@ -146,43 +152,47 @@ export async function getHouseholdMembers(householdId: string) {
  * Invite a user to household by email (creates pending invite)
  */
 export async function inviteMember(householdId: string, inviterId: string, input: InviteMemberInput) {
-  // Find user by email
-  const user = await prisma.user.findUnique({
-    where: { email: input.email },
+  // The schema already trims and lowercases; accounts created before that may still be mixed case
+  const email = input.email;
+  const sameEmail = { equals: email, mode: 'insensitive' as const };
+
+  // The invitee may not have a Recta account yet: the invite is then kept by email and claimed
+  // when that email signs in verified (claimEmailInvites)
+  const user = await prisma.user.findFirst({
+    where: { email: sameEmail },
   });
 
-  if (!user) {
-    throw new NotFoundError('User');
-  }
-
-  // Check if already a member
-  const existingMember = await prisma.householdMember.findUnique({
-    where: {
-      householdId_userId: {
-        householdId,
-        userId: user.id,
+  if (user) {
+    const existingMember = await prisma.householdMember.findUnique({
+      where: {
+        householdId_userId: {
+          householdId,
+          userId: user.id,
+        },
       },
-    },
-  });
+    });
 
-  if (existingMember) {
-    throw new ConflictError('User is already a member of this household');
+    if (existingMember) {
+      throw new HouseholdMemberExistsError();
+    }
   }
+
+  const now = new Date();
 
   // Check if there's already a pending invite
   const existingInvite = await prisma.householdInvite.findFirst({
     where: {
       householdId,
-      email: input.email,
+      email: sameEmail,
       status: 'PENDING',
       expiresAt: {
-        gt: new Date(),
+        gt: now,
       },
     },
   });
 
   if (existingInvite) {
-    throw new ConflictError('User already has a pending invite for this household');
+    throw new HouseholdInvitePendingError();
   }
 
   // Check member limit: plan supports up to 2 active members per household (family plan)
@@ -192,11 +202,11 @@ export async function inviteMember(householdId: string, inviterId: string, input
   });
 
   if (activeMembersCount >= MAX_MEMBERS) {
-    throw new BadRequestError(`O limite é de ${MAX_MEMBERS} membros por household. Esta household já possui ${activeMembersCount} ${activeMembersCount === 1 ? 'membro' : 'membros'} ativo${activeMembersCount === 1 ? '' : 's'}.`);
+    throw new HouseholdFullError(`O limite é de ${MAX_MEMBERS} membros por household. Esta household já possui ${activeMembersCount} ${activeMembersCount === 1 ? 'membro' : 'membros'} ativo${activeMembersCount === 1 ? '' : 's'}.`);
   }
 
   // Create pending invite (expires in 7 days)
-  const expiresAt = new Date();
+  const expiresAt = new Date(now);
   expiresAt.setDate(expiresAt.getDate() + 7);
 
   // Get household and inviter info for notification
@@ -214,13 +224,18 @@ export async function inviteMember(householdId: string, inviterId: string, input
     throw new NotFoundError('Household');
   }
 
+  // An expired invite is still PENDING in the table and would hit @@unique([householdId, email, status])
+  await prisma.householdInvite.deleteMany({
+    where: { householdId, email: sameEmail, status: 'PENDING', expiresAt: { lte: now } },
+  });
+
   // Create invite
   const invite = await prisma.householdInvite.create({
     data: {
       householdId,
       inviterId,
-      inviteeId: user.id,
-      email: input.email,
+      inviteeId: user?.id ?? null,
+      email,
       role: input.role,
       status: 'PENDING',
       expiresAt,
@@ -243,12 +258,10 @@ export async function inviteMember(householdId: string, inviterId: string, input
     },
   });
 
-  // Create notification for the invitee (async, don't block invite creation)
-  // Dynamic import to avoid circular dependency
-  try {
-    const { createHouseholdInviteNotification } = await import('../notifications/notifications.service.js');
-    
-    await createHouseholdInviteNotification({
+  // Create notification for the invitee (async, don't block invite creation). Without an account
+  // it is created when the invite is claimed.
+  if (user) {
+    await notifyInvitee({
       inviteId: invite.id,
       inviteeId: user.id,
       householdId: household.id,
@@ -257,12 +270,71 @@ export async function inviteMember(householdId: string, inviterId: string, input
       role: input.role,
       expiresAt,
     });
-  } catch (error) {
-    // Log error but don't fail invite creation if notification fails
-    console.error('[inviteMember] Error creating notification:', error);
   }
 
-  return invite;
+  return { ...invite, inviteeRegistered: Boolean(user) };
+}
+
+/** In-app notification for an invite; a failure is logged and never fails the invite. */
+async function notifyInvitee(params: {
+  inviteId: string;
+  inviteeId: string;
+  householdId: string;
+  householdName: string;
+  inviterName: string;
+  role: HouseholdRole;
+  expiresAt: Date;
+}) {
+  try {
+    // Dynamic import to avoid circular dependency
+    const { createHouseholdInviteNotification } = await import('../notifications/notifications.service.js');
+    await createHouseholdInviteNotification(params);
+  } catch (error) {
+    console.error('[inviteMember] Error creating notification:', error);
+  }
+}
+
+/**
+ * Attach invites sent to an email that had no account yet to the user now signed in with it.
+ * Only for a verified email: otherwise anyone could register someone else's address and take
+ * the invite. Returns how many invites were claimed.
+ */
+export async function claimEmailInvites(userId: string, email: string, emailVerified: boolean) {
+  if (!emailVerified || !email?.trim()) return 0;
+
+  const invites = await prisma.householdInvite.findMany({
+    where: {
+      inviteeId: null,
+      status: 'PENDING',
+      expiresAt: { gt: new Date() },
+      email: { equals: email.trim(), mode: 'insensitive' },
+    },
+    include: {
+      household: { select: { id: true, name: true } },
+      inviter: { select: { email: true, displayName: true } },
+    },
+  });
+
+  let claimed = 0;
+  for (const invite of invites) {
+    // Conditional update: parallel requests of the same sign-in claim each invite once
+    const { count } = await prisma.householdInvite.updateMany({
+      where: { id: invite.id, inviteeId: null },
+      data: { inviteeId: userId },
+    });
+    if (count === 0) continue;
+    claimed += 1;
+    await notifyInvitee({
+      inviteId: invite.id,
+      inviteeId: userId,
+      householdId: invite.household.id,
+      householdName: invite.household.name,
+      inviterName: invite.inviter.displayName || invite.inviter.email || 'Usuário',
+      role: invite.role,
+      expiresAt: invite.expiresAt,
+    });
+  }
+  return claimed;
 }
 
 /**
@@ -574,23 +646,15 @@ export async function createPersonalHousehold(userId: string, email: string) {
  * This ensures consistency - users always get their personal household, not a shared one
  */
 export async function getOrCreatePersonalHousehold(userId: string, email: string) {
-  // Find all household memberships and sort by household creation date
-  // The oldest household (by createdAt) is the personal one
-  const allMemberships = await prisma.householdMember.findMany({
-    where: { userId },
-    include: { household: true },
+  // The oldest household (by createdAt) the user belongs to is the personal one.
+  // One query: the database picks it instead of loading every membership + household.
+  const personal = await prisma.household.findFirst({
+    where: { members: { some: { userId } } },
+    orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
   });
 
-  if (allMemberships.length > 0) {
-    // Find the oldest household by household.createdAt
-    // This ensures we return the personal household (first one created)
-    const oldestMembership = allMemberships.reduce((oldest, current) => {
-      const oldestDate = new Date(oldest.household.createdAt).getTime();
-      const currentDate = new Date(current.household.createdAt).getTime();
-      return currentDate < oldestDate ? current : oldest;
-    });
-    
-    return oldestMembership.household;
+  if (personal) {
+    return personal;
   }
 
   return await createPersonalHousehold(userId, email);
@@ -780,6 +844,11 @@ export async function rejectInvite(inviteId: string, userId: string) {
     throw new BadRequestError('Invite is not pending');
   }
 
+  // A previous rejected/cancelled invite for this email would hit @@unique([householdId, email, status])
+  await prisma.householdInvite.deleteMany({
+    where: { householdId: invite.householdId, email: invite.email, status: 'REJECTED', id: { not: inviteId } },
+  });
+
   const updatedInvite = await prisma.householdInvite.update({
     where: { id: inviteId },
     data: {
@@ -834,6 +903,11 @@ export async function cancelInvite(inviteId: string, inviterId: string) {
   if (invite.status !== 'PENDING') {
     throw new BadRequestError('Invite is not pending');
   }
+
+  // A previous rejected/cancelled invite for this email would hit @@unique([householdId, email, status])
+  await prisma.householdInvite.deleteMany({
+    where: { householdId: invite.householdId, email: invite.email, status: 'REJECTED', id: { not: inviteId } },
+  });
 
   const updatedInvite = await prisma.householdInvite.update({
     where: { id: inviteId },

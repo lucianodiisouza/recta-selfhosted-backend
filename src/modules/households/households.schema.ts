@@ -28,7 +28,9 @@ export type UpdateHouseholdInput = z.infer<typeof updateHouseholdSchema>;
  * Invite member request
  */
 export const inviteMemberSchema = z.object({
-  email: z.string().email(),
+  // Normalized so the lookup, the pending-invite check and the stored row agree regardless of how
+  // the keyboard capitalized or padded it
+  email: z.string().trim().toLowerCase().email(),
   role: z.nativeEnum(HouseholdRole).refine(
     (val) => val === HouseholdRole.EDITOR || val === HouseholdRole.VIEWER,
     'Role must be EDITOR or VIEWER'
@@ -36,6 +38,16 @@ export const inviteMemberSchema = z.object({
 });
 
 export type InviteMemberInput = z.infer<typeof inviteMemberSchema>;
+
+/**
+ * Create join code request
+ */
+export const joinCodeRoleSchema = z.object({
+  role: z.nativeEnum(HouseholdRole).refine(
+    (val) => val === HouseholdRole.EDITOR || val === HouseholdRole.VIEWER,
+    'Role must be EDITOR or VIEWER'
+  ).default(HouseholdRole.VIEWER),
+});
 
 /**
  * Update member role request

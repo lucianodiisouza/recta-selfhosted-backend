@@ -10,6 +10,7 @@ import {
   createHouseholdSchema,
   updateHouseholdSchema,
   inviteMemberSchema,
+  joinCodeRoleSchema,
   updateMemberRoleSchema,
   updatePersonalAccountAccessSchema,
   updateSharedAccountIdsSchema,
@@ -17,6 +18,7 @@ import {
   memberIdParamSchema,
 } from './households.schema.js';
 import * as householdsService from './households.service.js';
+import * as joinCodesService from './join-codes.service.js';
 
 export async function householdRoutes(app: FastifyInstance) {
   // All routes require authentication
@@ -59,7 +61,7 @@ export async function householdRoutes(app: FastifyInstance) {
     },
   }, async (request, reply) => {
     const authUser = getAuthUser(request);
-    const user = await getUserByFirebaseUid(authUser.uid, authUser.email);
+    const user = await getUserByFirebaseUid(authUser.uid, authUser.email, authUser.emailVerified);
 
     const households = await getUserHouseholds(user.id);
 
@@ -90,14 +92,14 @@ export async function householdRoutes(app: FastifyInstance) {
           type: 'object',
           properties: {
             success: { type: 'boolean' },
-            data: { type: 'object' },
+            data: { type: 'object', additionalProperties: true },
           },
         },
       },
     },
   }, async (request, reply) => {
     const authUser = getAuthUser(request);
-    const user = await getUserByFirebaseUid(authUser.uid, authUser.email);
+    const user = await getUserByFirebaseUid(authUser.uid, authUser.email, authUser.emailVerified);
     const input = createHouseholdSchema.parse(request.body);
 
     const household = await householdsService.createHousehold(user.id, input);
@@ -131,7 +133,7 @@ export async function householdRoutes(app: FastifyInstance) {
             type: 'object',
             properties: {
               success: { type: 'boolean' },
-              data: { type: 'object' },
+              data: { type: 'object', additionalProperties: true },
             },
           },
         },
@@ -179,7 +181,7 @@ export async function householdRoutes(app: FastifyInstance) {
             type: 'object',
             properties: {
               success: { type: 'boolean' },
-              data: { type: 'object' },
+              data: { type: 'object', additionalProperties: true },
             },
           },
         },
@@ -258,7 +260,7 @@ export async function householdRoutes(app: FastifyInstance) {
     async (request, reply) => {
       const { householdId } = householdIdParamSchema.parse(request.params);
       const authUser = getAuthUser(request);
-      const user = await getUserByFirebaseUid(authUser.uid, authUser.email);
+      const user = await getUserByFirebaseUid(authUser.uid, authUser.email, authUser.emailVerified);
 
       await requireHouseholdMember(request, householdId);
       await householdsService.leaveHousehold(householdId, user.id);
@@ -340,9 +342,17 @@ export async function householdRoutes(app: FastifyInstance) {
 
       const members = await householdsService.getHouseholdMembers(householdId);
 
+      // Remote MCP connections (an AI assistant) never get other people's emails.
+      const data = request.authKind === 'mcp'
+        ? members.map(({ user, ...member }) => {
+            const { email: _email, ...rest } = user ?? {};
+            return { ...member, user: rest };
+          })
+        : members;
+
       return reply.send({
         success: true,
-        data: members,
+        data,
       });
     }
   );
@@ -354,6 +364,8 @@ export async function householdRoutes(app: FastifyInstance) {
   app.post<{ Params: { householdId: string } }>(
     '/:householdId/invite',
     {
+      // Per inviter (the rate limit key is the token uid): caps invite spam to arbitrary emails
+      config: { rateLimit: { max: 20, timeWindow: 60 * 60 * 1000 } },
       schema: {
         description: 'Invite a user to the household (OWNER only)',
         tags: ['Households'],
@@ -369,7 +381,8 @@ export async function householdRoutes(app: FastifyInstance) {
           type: 'object',
           required: ['email'],
           properties: {
-            email: { type: 'string', format: 'email' },
+            // Validated by inviteMemberSchema after trimming (keyboards add a trailing space)
+            email: { type: 'string', maxLength: 254 },
             role: { type: 'string', enum: ['EDITOR', 'VIEWER'] },
           },
         },
@@ -378,7 +391,7 @@ export async function householdRoutes(app: FastifyInstance) {
             type: 'object',
             properties: {
               success: { type: 'boolean' },
-              data: { type: 'object' },
+              data: { type: 'object', additionalProperties: true },
             },
           },
         },
@@ -389,7 +402,7 @@ export async function householdRoutes(app: FastifyInstance) {
       await requireOwner(request, householdId);
 
       const authUser = getAuthUser(request);
-      const user = await getUserByFirebaseUid(authUser.uid, authUser.email);
+      const user = await getUserByFirebaseUid(authUser.uid, authUser.email, authUser.emailVerified);
 
       const input = inviteMemberSchema.parse(request.body);
       const invite = await householdsService.inviteMember(householdId, user.id, input);
@@ -432,7 +445,7 @@ export async function householdRoutes(app: FastifyInstance) {
             type: 'object',
             properties: {
               success: { type: 'boolean' },
-              data: { type: 'object' },
+              data: { type: 'object', additionalProperties: true },
             },
           },
         },
@@ -492,7 +505,7 @@ export async function householdRoutes(app: FastifyInstance) {
     async (request, reply) => {
       const { householdId } = householdIdParamSchema.parse(request.params);
       const authUser = getAuthUser(request);
-      const user = await getUserByFirebaseUid(authUser.uid, authUser.email);
+      const user = await getUserByFirebaseUid(authUser.uid, authUser.email, authUser.emailVerified);
 
       // Verify user is a member of the household
       await requireHouseholdMember(request, householdId);
@@ -557,7 +570,7 @@ export async function householdRoutes(app: FastifyInstance) {
       await requireHouseholdMember(request, householdId);
 
       const authUser = getAuthUser(request);
-      const user = await getUserByFirebaseUid(authUser.uid, authUser.email);
+      const user = await getUserByFirebaseUid(authUser.uid, authUser.email, authUser.emailVerified);
 
       const input = updateSharedAccountIdsSchema.parse(request.body);
 
@@ -647,7 +660,7 @@ export async function householdRoutes(app: FastifyInstance) {
     async (request, reply) => {
       const { householdId } = householdIdParamSchema.parse(request.params);
       const authUser = getAuthUser(request);
-      const user = await getUserByFirebaseUid(authUser.uid, authUser.email);
+      const user = await getUserByFirebaseUid(authUser.uid, authUser.email, authUser.emailVerified);
       await requireOwner(request, householdId);
 
       const { memberId } = memberIdParamSchema
@@ -661,6 +674,168 @@ export async function householdRoutes(app: FastifyInstance) {
         success: true,
         message: 'Ownership transferred successfully',
       });
+    }
+  );
+
+  // ============================================================================
+  // JOIN CODES (share a code or link recta.app/join/<code>; redeeming joins at once)
+  // ============================================================================
+
+  const joinCodeResponse = {
+    200: {
+      type: 'object',
+      properties: {
+        success: { type: 'boolean' },
+        data: { type: ['object', 'null'], additionalProperties: true },
+      },
+    },
+  };
+
+  /**
+   * POST /households/:householdId/join-codes
+   * New join code (OWNER only); revokes the one still active
+   */
+  app.post<{ Params: { householdId: string } }>(
+    '/:householdId/join-codes',
+    {
+      config: { rateLimit: { max: 30, timeWindow: 60 * 60 * 1000 } },
+      schema: {
+        description: 'Create a join code for the household (OWNER only)',
+        tags: ['Households'],
+        security: [{ bearerAuth: [] }],
+        params: {
+          type: 'object',
+          required: ['householdId'],
+          properties: { householdId: { type: 'string', format: 'uuid' } },
+        },
+        body: {
+          type: 'object',
+          properties: { role: { type: 'string', enum: ['EDITOR', 'VIEWER'] } },
+        },
+        response: { 201: joinCodeResponse[200] },
+      },
+    },
+    async (request, reply) => {
+      const { householdId } = householdIdParamSchema.parse(request.params);
+      const membership = await requireOwner(request, householdId);
+      const { role } = joinCodeRoleSchema.parse(request.body ?? {});
+      const joinCode = await joinCodesService.createJoinCode(householdId, membership.userId, role);
+      return reply.status(201).send({ success: true, data: joinCode });
+    }
+  );
+
+  /**
+   * GET /households/:householdId/join-codes/active
+   * The code still waiting to be used, or null (OWNER only)
+   */
+  app.get<{ Params: { householdId: string } }>(
+    '/:householdId/join-codes/active',
+    {
+      schema: {
+        description: 'Get the active join code of the household (OWNER only)',
+        tags: ['Households'],
+        security: [{ bearerAuth: [] }],
+        params: {
+          type: 'object',
+          required: ['householdId'],
+          properties: { householdId: { type: 'string', format: 'uuid' } },
+        },
+        response: joinCodeResponse,
+      },
+    },
+    async (request, reply) => {
+      const { householdId } = householdIdParamSchema.parse(request.params);
+      await requireOwner(request, householdId);
+      const joinCode = await joinCodesService.getActiveJoinCode(householdId);
+      return reply.send({ success: true, data: joinCode });
+    }
+  );
+
+  /**
+   * DELETE /households/:householdId/join-codes/:joinCodeId
+   * Revoke a join code (OWNER only)
+   */
+  app.delete<{ Params: { householdId: string; joinCodeId: string } }>(
+    '/:householdId/join-codes/:joinCodeId',
+    {
+      schema: {
+        description: 'Revoke a join code (OWNER only)',
+        tags: ['Households'],
+        security: [{ bearerAuth: [] }],
+        params: {
+          type: 'object',
+          required: ['householdId', 'joinCodeId'],
+          properties: {
+            householdId: { type: 'string', format: 'uuid' },
+            joinCodeId: { type: 'string', format: 'uuid' },
+          },
+        },
+      },
+    },
+    async (request, reply) => {
+      const { householdId } = householdIdParamSchema.parse(request.params);
+      await requireOwner(request, householdId);
+      await joinCodesService.revokeJoinCode(householdId, request.params.joinCodeId);
+      return reply.send({ success: true });
+    }
+  );
+
+  // Per user (the rate limit key is the token uid): caps guessing codes
+  const joinGuessLimit = { rateLimit: { max: 20, timeWindow: 60 * 60 * 1000 } };
+
+  /**
+   * GET /households/join/:code
+   * Household, inviter and role behind a code, for the confirm screen
+   */
+  app.get<{ Params: { code: string } }>(
+    '/join/:code',
+    {
+      config: joinGuessLimit,
+      schema: {
+        description: 'Preview a join code',
+        tags: ['Households'],
+        security: [{ bearerAuth: [] }],
+        params: {
+          type: 'object',
+          required: ['code'],
+          properties: { code: { type: 'string', maxLength: 64 } },
+        },
+        response: joinCodeResponse,
+      },
+    },
+    async (request, reply) => {
+      const authUser = getAuthUser(request);
+      const user = await getUserByFirebaseUid(authUser.uid, authUser.email, authUser.emailVerified);
+      const preview = await joinCodesService.previewJoinCode(request.params.code, user.id);
+      return reply.send({ success: true, data: preview });
+    }
+  );
+
+  /**
+   * POST /households/join/:code
+   * Join the household behind a code right away
+   */
+  app.post<{ Params: { code: string } }>(
+    '/join/:code',
+    {
+      config: joinGuessLimit,
+      schema: {
+        description: 'Join a household with a join code',
+        tags: ['Households'],
+        security: [{ bearerAuth: [] }],
+        params: {
+          type: 'object',
+          required: ['code'],
+          properties: { code: { type: 'string', maxLength: 64 } },
+        },
+        response: { 201: joinCodeResponse[200] },
+      },
+    },
+    async (request, reply) => {
+      const authUser = getAuthUser(request);
+      const user = await getUserByFirebaseUid(authUser.uid, authUser.email, authUser.emailVerified);
+      const joined = await joinCodesService.redeemJoinCode(request.params.code, user.id);
+      return reply.status(201).send({ success: true, data: joined });
     }
   );
 
@@ -731,8 +906,9 @@ export async function householdRoutes(app: FastifyInstance) {
     },
     async (request, reply) => {
       const authUser = getAuthUser(request);
-      const user = await getUserByFirebaseUid(authUser.uid, authUser.email);
+      const user = await getUserByFirebaseUid(authUser.uid, authUser.email, authUser.emailVerified);
 
+      await householdsService.claimEmailInvites(user.id, user.email, authUser.emailVerified);
       const invites = await householdsService.getPendingInvites(user.id);
 
       return reply.send({
@@ -765,7 +941,7 @@ export async function householdRoutes(app: FastifyInstance) {
             type: 'object',
             properties: {
               success: { type: 'boolean' },
-              data: { type: 'object' },
+              data: { type: 'object', additionalProperties: true },
             },
           },
         },
@@ -774,7 +950,7 @@ export async function householdRoutes(app: FastifyInstance) {
     async (request, reply) => {
       const { inviteId } = request.params;
       const authUser = getAuthUser(request);
-      const user = await getUserByFirebaseUid(authUser.uid, authUser.email);
+      const user = await getUserByFirebaseUid(authUser.uid, authUser.email, authUser.emailVerified);
 
       const member = await householdsService.acceptInvite(inviteId, user.id);
 
@@ -817,7 +993,7 @@ export async function householdRoutes(app: FastifyInstance) {
     async (request, reply) => {
       const { inviteId } = request.params;
       const authUser = getAuthUser(request);
-      const user = await getUserByFirebaseUid(authUser.uid, authUser.email);
+      const user = await getUserByFirebaseUid(authUser.uid, authUser.email, authUser.emailVerified);
 
       await householdsService.rejectInvite(inviteId, user.id);
 
@@ -953,7 +1129,7 @@ export async function householdRoutes(app: FastifyInstance) {
     async (request, reply) => {
       const { inviteId } = request.params;
       const authUser = getAuthUser(request);
-      const user = await getUserByFirebaseUid(authUser.uid, authUser.email);
+      const user = await getUserByFirebaseUid(authUser.uid, authUser.email, authUser.emailVerified);
 
       await householdsService.cancelInvite(inviteId, user.id);
 

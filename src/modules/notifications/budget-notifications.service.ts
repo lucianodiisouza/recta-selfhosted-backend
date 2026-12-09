@@ -1,9 +1,9 @@
 import { prisma } from '../../shared/db/prisma.js';
 import { NotificationType } from './notifications.schema.js';
 import { createNotification } from './notifications.service.js';
-import { Prisma } from '../../generated/prisma/client.js';
 import { CategoryName, CATEGORY_NAME_DISPLAY } from '../../shared/enums/index.js';
 import { isCustomCategoryName, toCustomCategoryId } from '../../shared/utils/categoryHelpers.js';
+import { calendarParts, monthRange } from '../../shared/utils/calendar-range.js';
 
 /**
  * Check budget status and create notifications for 75% and 100% thresholds
@@ -21,16 +21,15 @@ export async function checkBudgetThresholds(
     return;
   }
 
-  // Get budget for this category and month
-  const monthStart = new Date(transactionDate);
-  monthStart.setDate(1);
-  monthStart.setHours(0, 0, 0, 0);
+  // Budget of the transaction's calendar month
+  const { year, month } = calendarParts(transactionDate);
+  const monthDates = monthRange(`${year}-${String(month).padStart(2, '0')}`);
 
   const budget = await prisma.budget.findFirst({
     where: {
       householdId,
       categoryName,
-      month: monthStart,
+      month: monthDates.gte,
       type: 'EXPENSE',
     },
   });
@@ -39,28 +38,17 @@ export async function checkBudgetThresholds(
     return; // No budget for this category
   }
 
-  // Calculate spending for this category in this month
-  const monthEnd = new Date(monthStart);
-  monthEnd.setMonth(monthEnd.getMonth() + 1);
-  monthEnd.setDate(0); // Last day of month
-  monthEnd.setHours(23, 59, 59, 999);
-
-  const transactions = await prisma.transaction.findMany({
-    where: {
-      householdId,
-      categoryName,
-      type: 'EXPENSE',
-      date: {
-        gte: monthStart,
-        lte: monthEnd,
-      },
-    },
-    select: { amount: true },
-  });
-
-  const spending = transactions.reduce((sum, t) => {
-    return sum + Math.abs(t.amount.toNumber());
-  }, 0);
+  // Spending of this category in this month, summed in SQL
+  const [{ spending: spendingText }] = await prisma.$queryRaw<Array<{ spending: string }>>`
+    SELECT COALESCE(SUM(ABS("amount")), 0)::text AS "spending"
+    FROM "transactions"
+    WHERE "household_id" = ${householdId}::uuid
+      AND "category_name" = ${categoryName}
+      AND "type" = 'EXPENSE'
+      AND "date" >= ${monthDates.gte}
+      AND "date" < ${monthDates.lt}
+  `;
+  const spending = Number(spendingText);
 
   const limit = budget.monthlyLimit.toNumber();
   if (limit <= 0) {
@@ -85,9 +73,10 @@ export async function checkBudgetThresholds(
       userId: {
         in: members.map((m) => m.userId),
       },
+      // created_at is a timestamp: the month in the app's zone (America/Sao_Paulo)
       createdAt: {
-        gte: monthStart,
-        lte: monthEnd,
+        gte: new Date(year, month - 1, 1),
+        lt: new Date(year, month, 1),
       },
     },
   });
@@ -152,7 +141,7 @@ export async function checkBudgetThresholds(
               percentage: roundedPercentage,
               spending,
               limit,
-              month: monthStart.toISOString(),
+              month: new Date(year, month - 1, 1).toISOString(),
             },
             deepLink,
           });
@@ -187,7 +176,7 @@ export async function checkBudgetThresholds(
               spending,
               limit,
               overBudget: overBudgetAmount,
-              month: monthStart.toISOString(),
+              month: new Date(year, month - 1, 1).toISOString(),
             },
             deepLink,
           });

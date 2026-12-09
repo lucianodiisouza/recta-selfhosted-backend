@@ -17,12 +17,7 @@ import { Prisma } from '../generated/prisma/client.js';
 import { prisma } from '../shared/db/prisma.js';
 import { AccountType, TransactionType } from '../shared/enums/index.js';
 import { recalculateCreditCardLimit } from '../shared/services/balance.service.js';
-
-function calculateBalanceChange(amount: number, isIncome: boolean, accountType: string): number {
-  const isCreditCard = accountType === AccountType.CREDIT;
-  if (isCreditCard) return isIncome ? -amount : amount;
-  return isIncome ? amount : -amount;
-}
+import { calculateBalanceChange } from '../shared/services/balance-math.js';
 
 async function main() {
   console.log('🔍 Finding accounts affected by fix_income migration...');

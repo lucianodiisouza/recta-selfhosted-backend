@@ -53,7 +53,7 @@ export async function accountRoutes(app: FastifyInstance) {
     
     // Get authenticated user
     const authUser = getAuthUser(request);
-    const user = await getUserByFirebaseUid(authUser.uid, authUser.email);
+    const user = await getUserByFirebaseUid(authUser.uid, authUser.email, authUser.emailVerified);
     
     // If no householdId provided, ensure user has a personal household
     const householdId = query.householdId || await ensurePersonalHousehold(request);
@@ -100,7 +100,7 @@ export async function accountRoutes(app: FastifyInstance) {
     
     // Get authenticated user
     const authUser = getAuthUser(request);
-    const user = await getUserByFirebaseUid(authUser.uid, authUser.email);
+    const user = await getUserByFirebaseUid(authUser.uid, authUser.email, authUser.emailVerified);
     
     // householdId is required for this endpoint
     if (!query.householdId) {
@@ -274,6 +274,19 @@ export async function accountRoutes(app: FastifyInstance) {
             accountId: { type: 'string', format: 'uuid' },
           },
         },
+        // Documents the fields with special rules; the full body is validated by updateAccountSchema.
+        body: {
+          type: 'object',
+          properties: {
+            availableLimit: {
+              type: 'number',
+              minimum: 0,
+              description:
+                'Credit cards only: the available limit the bank shows today (0..limit). Stored as ' +
+                'limitAdjustment = limit - debt - availableLimit; no transaction is created.',
+            },
+          },
+        },
         response: {
           200: {
             type: 'object',
@@ -423,9 +436,11 @@ export async function accountRoutes(app: FastifyInstance) {
         },
         body: {
           type: 'object',
+          required: ['newBalance'],
           properties: {
-            amount: { type: 'number' },
+            newBalance: { type: 'number' },
             reason: { type: 'string' },
+            date: { type: 'string', format: 'date' },
           },
         },
         response: {

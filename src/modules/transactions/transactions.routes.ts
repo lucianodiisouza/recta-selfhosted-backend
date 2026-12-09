@@ -14,6 +14,7 @@ import {
   transactionSummaryQuerySchema,
   batchCreateTransactionsSchema,
   batchDeleteTransactionsSchema,
+  deleteInstallmentsQuerySchema,
   payInvoiceSchema,
   creditCardInvoiceParamsSchema,
   undoPaymentParamsSchema,
@@ -26,6 +27,7 @@ import {
 import { updateTransactionSplitSchema } from './transaction-splits.schema.js';
 import * as transactionsService from './transactions.service.js';
 import * as transactionSplitsService from './transaction-splits.service.js';
+import { withClientId } from './idempotency.js';
 
 export async function transactionRoutes(app: FastifyInstance) {
   // All routes require authentication
@@ -47,6 +49,14 @@ export async function transactionRoutes(app: FastifyInstance) {
           householdId: { type: 'string', format: 'uuid' },
           limit: { type: 'number', minimum: 1, maximum: 100 },
           cursor: { type: 'string' },
+          categoryName: {
+            type: 'string',
+            description: 'Single category filter (system enum or CUSTOM:<uuid>). Kept for older clients; unioned with categoryNames.',
+          },
+          categoryNames: {
+            type: 'string',
+            description: 'Comma-separated category filter, e.g. FOOD,HOUSING,CUSTOM:<uuid>. Matches any of them; at most 20; empty means no filter.',
+          },
         },
       },
       response: {
@@ -146,7 +156,7 @@ export async function transactionRoutes(app: FastifyInstance) {
           type: 'object',
           properties: {
             success: { type: 'boolean' },
-            data: { type: 'object', additionalProperties: true },
+            data: { type: 'array', items: { type: 'object', additionalProperties: true } },
           },
         },
       },
@@ -281,6 +291,7 @@ export async function transactionRoutes(app: FastifyInstance) {
    * POST /transactions
    * Create a new transaction (EDITOR+)
    * If householdId is not provided, creates a personal household automatically
+   * Optional clientId (UUID) makes it idempotent: a retry returns the existing transaction with 200
    */
   app.post('/', {
     schema: {
@@ -292,9 +303,17 @@ export async function transactionRoutes(app: FastifyInstance) {
         properties: {
           amount: { type: 'number' },
           category: { type: 'string' },
+          clientId: { type: 'string', format: 'uuid' },
         },
       },
       response: {
+        200: {
+          type: 'object',
+          properties: {
+            success: { type: 'boolean' },
+            data: { type: 'object', additionalProperties: true },
+          },
+        },
         201: {
           type: 'object',
           properties: {
@@ -309,7 +328,7 @@ export async function transactionRoutes(app: FastifyInstance) {
     
     // Get authenticated user
     const authUser = getAuthUser(request);
-    const user = await getUserByFirebaseUid(authUser.uid, authUser.email);
+    const user = await getUserByFirebaseUid(authUser.uid, authUser.email, authUser.emailVerified);
     
     // If no householdId provided, ensure user has a personal household
     const householdId = input.householdId || await ensurePersonalHousehold(request);
@@ -318,12 +337,13 @@ export async function transactionRoutes(app: FastifyInstance) {
     await requireEditor(request, householdId);
 
     // Pass userId to allow using personal accounts in shared household
-    const transaction = await transactionsService.createTransaction({
-      ...input,
-      householdId,
-    }, user.id);
+    const { result: transaction, replayed } = await withClientId({
+      clientId: input.clientId,
+      find: (clientId) => transactionsService.findTransactionByClientId(householdId, clientId, 'transaction'),
+      create: () => transactionsService.createTransaction({ ...input, householdId }, user.id),
+    });
 
-    return reply.status(201).send({
+    return reply.status(replayed ? 200 : 201).send({
       success: true,
       data: transaction,
     });
@@ -333,6 +353,8 @@ export async function transactionRoutes(app: FastifyInstance) {
    * POST /transactions/batch
    * Create multiple transactions at once (EDITOR+)
    * If householdId is not provided, creates a personal household automatically
+   * Optional per-row clientId (UUID): rows already created by an earlier attempt are skipped;
+   * responds 200 when nothing was left to create. data = { count: created, replayed: skipped }
    */
   app.post('/batch', {
     schema: {
@@ -346,6 +368,13 @@ export async function transactionRoutes(app: FastifyInstance) {
         },
       },
       response: {
+        200: {
+          type: 'object',
+          properties: {
+            success: { type: 'boolean' },
+            data: { type: 'object', additionalProperties: true },
+          },
+        },
         201: {
           type: 'object',
           properties: {
@@ -369,7 +398,8 @@ export async function transactionRoutes(app: FastifyInstance) {
       householdId,
     });
 
-    return reply.status(201).send({
+    // 200 when every row had already been created by an earlier attempt (same clientIds)
+    return reply.status(result.count === 0 ? 200 : 201).send({
       success: true,
       data: result,
     });
@@ -402,9 +432,9 @@ export async function transactionRoutes(app: FastifyInstance) {
     },
   }, async (request, reply) => {
     const input = batchDeleteTransactionsSchema.parse(request.body);
-    await requireEditor(request, input.householdId);
+    const membership = await requireEditor(request, input.householdId);
 
-    const result = await transactionsService.batchDeleteTransactions(input);
+    const result = await transactionsService.batchDeleteTransactions(input, membership.userId);
 
     return reply.send({
       success: true,
@@ -490,12 +520,13 @@ export async function transactionRoutes(app: FastifyInstance) {
 
       // Get transaction to verify household access
       const existingTransaction = await transactionsService.getTransaction(transactionId);
-      await requireEditor(request, existingTransaction.householdId);
+      const membership = await requireEditor(request, existingTransaction.householdId);
 
       const transaction = await transactionsService.updateTransaction(
         transactionId,
         existingTransaction.householdId,
-        input
+        input,
+        membership.userId
       );
 
       return reply.send({
@@ -533,11 +564,68 @@ export async function transactionRoutes(app: FastifyInstance) {
 
       // Get transaction to verify household access
       const existingTransaction = await transactionsService.getTransaction(transactionId);
-      await requireEditor(request, existingTransaction.householdId);
+      const membership = await requireEditor(request, existingTransaction.householdId);
 
-      await transactionsService.deleteTransaction(transactionId, existingTransaction.householdId);
+      await transactionsService.deleteTransaction(transactionId, existingTransaction.householdId, membership.userId);
 
       return reply.status(204).send();
+    }
+  );
+
+  /**
+   * DELETE /transactions/:transactionId/installments?scope=all|subsequent
+   * Delete the installment purchase this transaction belongs to in one request (EDITOR+, fdbk #234)
+   */
+  app.delete<{ Params: { transactionId: string }; Querystring: { scope?: string } }>(
+    '/:transactionId/installments',
+    {
+      schema: {
+        description: 'Delete every installment of the purchase this transaction belongs to (EDITOR+)',
+        tags: ['Transactions'],
+        security: [{ bearerAuth: [] }],
+        params: {
+          type: 'object',
+          required: ['transactionId'],
+          properties: {
+            transactionId: { type: 'string', format: 'uuid' },
+          },
+        },
+        querystring: {
+          type: 'object',
+          properties: {
+            scope: { type: 'string', enum: ['all', 'subsequent'] },
+          },
+        },
+        response: {
+          200: {
+            type: 'object',
+            properties: {
+              success: { type: 'boolean' },
+              data: {
+                type: 'object',
+                properties: { count: { type: 'number' } },
+              },
+            },
+          },
+        },
+      },
+    },
+    async (request, reply) => {
+      const { transactionId } = transactionIdParamSchema.parse(request.params);
+      const { scope } = deleteInstallmentsQuerySchema.parse(request.query);
+
+      // Same authorization as the single delete: the transaction's household, EDITOR+
+      const existingTransaction = await transactionsService.getTransaction(transactionId);
+      const membership = await requireEditor(request, existingTransaction.householdId);
+
+      const result = await transactionsService.deleteInstallmentGroup(
+        transactionId,
+        existingTransaction.householdId,
+        scope,
+        membership.userId
+      );
+
+      return reply.send({ success: true, data: result });
     }
   );
 
@@ -622,6 +710,7 @@ export async function transactionRoutes(app: FastifyInstance) {
   /**
    * POST /transactions/credit-cards/:accountId/pay-invoice
    * Pay credit card invoice for a specific month
+   * Optional clientId (UUID) makes it idempotent: a retry returns the existing payment with 200
    */
   app.post<{ Params: { accountId: string } }>(
     '/credit-cards/:accountId/pay-invoice',
@@ -646,9 +735,17 @@ export async function transactionRoutes(app: FastifyInstance) {
             month: { type: 'string', pattern: '^\\d{4}-\\d{2}$' },
             description: { type: 'string' },
             householdId: { type: 'string', format: 'uuid' },
+            clientId: { type: 'string', format: 'uuid' },
           },
         },
         response: {
+          200: {
+            type: 'object',
+            properties: {
+              success: { type: 'boolean' },
+              data: { type: 'object', additionalProperties: true },
+            },
+          },
           201: {
             type: 'object',
             properties: {
@@ -671,13 +768,16 @@ export async function transactionRoutes(app: FastifyInstance) {
       
       await requireEditor(request, householdId);
 
-      const result = await transactionsService.payCreditCardInvoice({
-        ...body,
-        accountId,
-        householdId,
+      const { result, replayed } = await withClientId<
+        Awaited<ReturnType<typeof transactionsService.payCreditCardInvoice>>
+        | NonNullable<Awaited<ReturnType<typeof transactionsService.findInvoicePaymentByClientId>>>
+      >({
+        clientId: body.clientId,
+        find: (clientId) => transactionsService.findInvoicePaymentByClientId(householdId, accountId, clientId),
+        create: () => transactionsService.payCreditCardInvoice({ ...body, accountId, householdId }),
       });
 
-      return reply.status(201).send({
+      return reply.status(replayed ? 200 : 201).send({
         success: true,
         data: result,
       });
@@ -719,11 +819,12 @@ export async function transactionRoutes(app: FastifyInstance) {
       
       // Get transaction to verify household access
       const paymentTransaction = await transactionsService.getTransaction(params.transactionId);
-      await requireEditor(request, paymentTransaction.householdId);
+      const membership = await requireEditor(request, paymentTransaction.householdId);
 
       const result = await transactionsService.undoCreditCardPayment(
         params,
-        paymentTransaction.householdId
+        paymentTransaction.householdId,
+        membership.userId
       );
 
       return reply.send({
@@ -741,6 +842,7 @@ export async function transactionRoutes(app: FastifyInstance) {
    * POST /transactions/transfers
    * Create a transfer between accounts (EDITOR+)
    * If householdId is not provided, uses personal household automatically
+   * Optional clientId (UUID) makes it idempotent: a retry returns the existing transfer with 200
    */
   app.post('/transfers', {
     schema: {
@@ -753,9 +855,17 @@ export async function transactionRoutes(app: FastifyInstance) {
           fromAccountId: { type: 'string', format: 'uuid' },
           toAccountId: { type: 'string', format: 'uuid' },
           amount: { type: 'number' },
+          clientId: { type: 'string', format: 'uuid' },
         },
       },
       response: {
+        200: {
+          type: 'object',
+          properties: {
+            success: { type: 'boolean' },
+            data: { type: 'object', additionalProperties: true },
+          },
+        },
         201: {
           type: 'object',
           properties: {
@@ -774,12 +884,13 @@ export async function transactionRoutes(app: FastifyInstance) {
     // Verify user has access to the household
     await requireEditor(request, householdId);
 
-    const transaction = await transactionsService.createTransfer({
-      ...input,
-      householdId,
+    const { result: transaction, replayed } = await withClientId({
+      clientId: input.clientId,
+      find: (clientId) => transactionsService.findTransactionByClientId(householdId, clientId, 'transfer'),
+      create: () => transactionsService.createTransfer({ ...input, householdId }),
     });
 
-    return reply.status(201).send({
+    return reply.status(replayed ? 200 : 201).send({
       success: true,
       data: transaction,
     });
@@ -793,6 +904,7 @@ export async function transactionRoutes(app: FastifyInstance) {
    * POST /transactions/allocations
    * Allocate balance to credit card limit (EDITOR+)
    * If householdId is not provided, uses personal household automatically
+   * Optional clientId (UUID) makes it idempotent: a retry returns the existing allocation with 200
    */
   app.post('/allocations', {
     schema: {
@@ -805,9 +917,17 @@ export async function transactionRoutes(app: FastifyInstance) {
           accountId: { type: 'string', format: 'uuid' },
           creditCardId: { type: 'string', format: 'uuid' },
           amount: { type: 'number' },
+          clientId: { type: 'string', format: 'uuid' },
         },
       },
       response: {
+        200: {
+          type: 'object',
+          properties: {
+            success: { type: 'boolean' },
+            data: { type: 'object', additionalProperties: true },
+          },
+        },
         201: {
           type: 'object',
           properties: {
@@ -826,12 +946,13 @@ export async function transactionRoutes(app: FastifyInstance) {
     // Verify user has access to the household
     await requireEditor(request, householdId);
 
-    const transaction = await transactionsService.createAllocation({
-      ...input,
-      householdId,
+    const { result: transaction, replayed } = await withClientId({
+      clientId: input.clientId,
+      find: (clientId) => transactionsService.findTransactionByClientId(householdId, clientId, 'allocation'),
+      create: () => transactionsService.createAllocation({ ...input, householdId }),
     });
 
-    return reply.status(201).send({
+    return reply.status(replayed ? 200 : 201).send({
       success: true,
       data: transaction,
     });
@@ -841,6 +962,7 @@ export async function transactionRoutes(app: FastifyInstance) {
    * POST /transactions/deallocations
    * Deallocate balance from credit card limit (EDITOR+)
    * If householdId is not provided, uses personal household automatically
+   * Optional clientId (UUID) makes it idempotent: a retry returns the existing deallocation with 200
    */
   app.post('/deallocations', {
     schema: {
@@ -853,9 +975,17 @@ export async function transactionRoutes(app: FastifyInstance) {
           accountId: { type: 'string', format: 'uuid' },
           creditCardId: { type: 'string', format: 'uuid' },
           amount: { type: 'number' },
+          clientId: { type: 'string', format: 'uuid' },
         },
       },
       response: {
+        200: {
+          type: 'object',
+          properties: {
+            success: { type: 'boolean' },
+            data: { type: 'object', additionalProperties: true },
+          },
+        },
         201: {
           type: 'object',
           properties: {
@@ -874,12 +1004,13 @@ export async function transactionRoutes(app: FastifyInstance) {
     // Verify user has access to the household
     await requireEditor(request, householdId);
 
-    const transaction = await transactionsService.createDeallocation({
-      ...input,
-      householdId,
+    const { result: transaction, replayed } = await withClientId({
+      clientId: input.clientId,
+      find: (clientId) => transactionsService.findTransactionByClientId(householdId, clientId, 'deallocation'),
+      create: () => transactionsService.createDeallocation({ ...input, householdId }),
     });
 
-    return reply.status(201).send({
+    return reply.status(replayed ? 200 : 201).send({
       success: true,
       data: transaction,
     });
@@ -980,7 +1111,7 @@ export async function transactionRoutes(app: FastifyInstance) {
     async (request, reply) => {
       const { splitId } = request.params;
       const authUser = getAuthUser(request);
-      const user = await getUserByFirebaseUid(authUser.uid, authUser.email);
+      const user = await getUserByFirebaseUid(authUser.uid, authUser.email, authUser.emailVerified);
       
       const input = updateTransactionSplitSchema.parse(request.body);
 

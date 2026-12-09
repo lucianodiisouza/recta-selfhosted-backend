@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { money } from '../../shared/utils/money.js';
 import { CategoryType, GENERAL_BUDGET_CATEGORY } from '../../shared/enums/index.js';
 import { localDateSchema } from '../../shared/utils/dateSchema.js';
 import { categoryNameSchema } from '../categories/categories.schema.js';
@@ -25,7 +26,7 @@ export const budgetCategoryNameSchema = z.union([
 export const createBudgetSchema = z.object({
   householdId: z.string().uuid().optional(), // Optional - will create personal household if not provided
   categoryName: budgetCategoryNameSchema,
-  monthlyLimit: z.coerce.number().positive('Monthly limit must be positive'),
+  monthlyLimit: money().positive('Monthly limit must be positive'),
   month: localDateSchema,
   type: categoryTypeEnum,
 });
@@ -36,7 +37,7 @@ export type CreateBudgetInput = z.infer<typeof createBudgetSchema>;
  * Update budget request
  */
 export const updateBudgetSchema = z.object({
-  monthlyLimit: z.coerce.number().positive('Monthly limit must be positive').optional(),
+  monthlyLimit: money().positive('Monthly limit must be positive').optional(),
   month: z.coerce.date().optional(),
   type: categoryTypeEnum.optional(),
 });

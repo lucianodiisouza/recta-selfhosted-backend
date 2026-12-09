@@ -7,6 +7,7 @@ import {
   notificationIdParamSchema,
 } from './notifications.schema.js';
 import * as notificationsService from './notifications.service.js';
+import { claimEmailInvites } from '../households/households.service.js';
 
 export async function notificationRoutes(app: FastifyInstance) {
   // All routes require authentication
@@ -46,7 +47,7 @@ export async function notificationRoutes(app: FastifyInstance) {
                   status: { type: 'string', enum: ['UNREAD', 'READ', 'ARCHIVED'] },
                   title: { type: 'string' },
                   message: { type: 'string' },
-                  metadata: { type: 'object' },
+                  metadata: { type: 'object', additionalProperties: true },
                   deepLink: { type: 'string', nullable: true },
                   readAt: { type: 'string', format: 'date-time', nullable: true },
                   archivedAt: { type: 'string', format: 'date-time', nullable: true },
@@ -70,9 +71,11 @@ export async function notificationRoutes(app: FastifyInstance) {
     },
   }, async (request, reply) => {
     const authUser = getAuthUser(request);
-    const user = await getUserByFirebaseUid(authUser.uid, authUser.email);
+    const user = await getUserByFirebaseUid(authUser.uid, authUser.email, authUser.emailVerified);
     const query = listNotificationsQuerySchema.parse(request.query);
 
+    // Invites sent before this email had an account show up as notifications from here on
+    await claimEmailInvites(user.id, user.email, authUser.emailVerified);
     const result = await notificationsService.getUserNotifications(user.id, query);
 
     return reply.send({
@@ -108,7 +111,7 @@ export async function notificationRoutes(app: FastifyInstance) {
     },
   }, async (request, reply) => {
     const authUser = getAuthUser(request);
-    const user = await getUserByFirebaseUid(authUser.uid, authUser.email);
+    const user = await getUserByFirebaseUid(authUser.uid, authUser.email, authUser.emailVerified);
 
     const count = await notificationsService.getUnreadNotificationCount(user.id);
 
@@ -148,7 +151,7 @@ export async function notificationRoutes(app: FastifyInstance) {
                 status: { type: 'string', enum: ['UNREAD', 'READ', 'ARCHIVED'] },
                 title: { type: 'string' },
                 message: { type: 'string' },
-                metadata: { type: 'object' },
+                metadata: { type: 'object', additionalProperties: true },
                 deepLink: { type: 'string', nullable: true },
                 readAt: { type: 'string', format: 'date-time', nullable: true },
                 archivedAt: { type: 'string', format: 'date-time', nullable: true },
@@ -165,7 +168,7 @@ export async function notificationRoutes(app: FastifyInstance) {
   }, async (request, reply) => {
     const { notificationId } = notificationIdParamSchema.parse(request.params);
     const authUser = getAuthUser(request);
-    const user = await getUserByFirebaseUid(authUser.uid, authUser.email);
+    const user = await getUserByFirebaseUid(authUser.uid, authUser.email, authUser.emailVerified);
 
     const notification = await notificationsService.getNotification(notificationId, user.id);
 
@@ -222,7 +225,7 @@ export async function notificationRoutes(app: FastifyInstance) {
       const { notificationId } = notificationIdParamSchema.parse(request.params);
       const input = updateNotificationStatusSchema.parse(request.body);
       const authUser = getAuthUser(request);
-      const user = await getUserByFirebaseUid(authUser.uid, authUser.email);
+      const user = await getUserByFirebaseUid(authUser.uid, authUser.email, authUser.emailVerified);
 
       const notification = await notificationsService.updateNotificationStatus(notificationId, user.id, input);
 
@@ -268,7 +271,7 @@ export async function notificationRoutes(app: FastifyInstance) {
     async (request, reply) => {
       const { notificationId } = notificationIdParamSchema.parse(request.params);
       const authUser = getAuthUser(request);
-      const user = await getUserByFirebaseUid(authUser.uid, authUser.email);
+      const user = await getUserByFirebaseUid(authUser.uid, authUser.email, authUser.emailVerified);
 
       const notification = await notificationsService.markNotificationAsRead(notificationId, user.id);
 
@@ -305,7 +308,7 @@ export async function notificationRoutes(app: FastifyInstance) {
     },
   }, async (request, reply) => {
     const authUser = getAuthUser(request);
-    const user = await getUserByFirebaseUid(authUser.uid, authUser.email);
+    const user = await getUserByFirebaseUid(authUser.uid, authUser.email, authUser.emailVerified);
 
     const result = await notificationsService.markAllNotificationsAsRead(user.id);
 
@@ -347,7 +350,7 @@ export async function notificationRoutes(app: FastifyInstance) {
     async (request, reply) => {
       const { notificationId } = notificationIdParamSchema.parse(request.params);
       const authUser = getAuthUser(request);
-      const user = await getUserByFirebaseUid(authUser.uid, authUser.email);
+      const user = await getUserByFirebaseUid(authUser.uid, authUser.email, authUser.emailVerified);
 
       await notificationsService.deleteNotification(notificationId, user.id);
 

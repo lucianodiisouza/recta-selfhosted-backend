@@ -68,20 +68,3 @@ export const monthFilterSchema = z.object({
     .regex(/^\d{4}-(0[1-9]|1[0-2])$/, 'Month must be in YYYY-MM format')
     .optional(),
 });
-
-/**
- * Parse month string to date range
- */
-export function parseMonthFilter(month: string): { start: Date; end: Date } {
-  const [year, monthNum] = month.split('-').map(Number);
-  const start = new Date(year!, monthNum! - 1, 1);
-  const end = new Date(year!, monthNum!, 0, 23, 59, 59, 999);
-  return { start, end };
-}
-
-
-
-
-
-
-

@@ -1,5 +1,5 @@
 import { prisma } from '../../shared/db/prisma.js';
-import { NotFoundError, BadRequestError } from '../../shared/errors/index.js';
+import { pickReferrer } from './referral-code.js';
 
 /**
  * Process referral code when a new user signs up
@@ -18,14 +18,17 @@ export async function processReferralCode(
   console.log(`[Referral] Processing referral code: ${code} for user: ${newUserId}`);
 
   // Find user by referral code
-  const referrer = await prisma.user.findFirst({
+  const candidates = await prisma.user.findMany({
     where: {
       referralCode: code,
     },
     select: {
       id: true,
+      firebaseUid: true,
     },
+    take: 10,
   });
+  const referrer = pickReferrer(candidates, code);
 
   if (!referrer) {
     // Invalid referral code - silently ignore (don't fail signup)

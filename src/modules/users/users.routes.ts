@@ -4,7 +4,6 @@ import { getUserByFirebaseUid } from '../../shared/middleware/authorization.midd
 import { prisma } from '../../shared/db/prisma.js';
 import { NotFoundError } from '../../shared/errors/index.js';
 import {
-  getUserById,
   updateUserPreferences,
   getOrCreateReferralCode,
   deleteUser,
@@ -39,7 +38,7 @@ export async function userRoutes(app: FastifyInstance) {
     },
     async (request, reply) => {
       const authUser = getAuthUser(request);
-      const user = await getUserByFirebaseUid(authUser.uid, authUser.email);
+      const user = await getUserByFirebaseUid(authUser.uid, authUser.email, authUser.emailVerified);
 
       return reply.send({
         success: true,
@@ -81,7 +80,7 @@ export async function userRoutes(app: FastifyInstance) {
     },
     async (request, reply) => {
       const authUser = getAuthUser(request);
-      const user = await getUserByFirebaseUid(authUser.uid, authUser.email);
+      const user = await getUserByFirebaseUid(authUser.uid, authUser.email, authUser.emailVerified);
       const input = updateUserPreferencesSchema.parse(request.body);
 
       const updated = await updateUserPreferences(user.id, input);
@@ -124,7 +123,7 @@ export async function userRoutes(app: FastifyInstance) {
     },
     async (request, reply) => {
       const authUser = getAuthUser(request);
-      const user = await getUserByFirebaseUid(authUser.uid, authUser.email);
+      const user = await getUserByFirebaseUid(authUser.uid, authUser.email, authUser.emailVerified);
       const referralCode = await getOrCreateReferralCode(user.id);
       const referralCount = await getReferralCount(user.id);
 

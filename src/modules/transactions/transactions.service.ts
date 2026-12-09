@@ -1,16 +1,29 @@
+import { randomUUID } from 'node:crypto';
 import { Prisma } from '../../generated/prisma/client.js';
 import { prisma } from '../../shared/db/prisma.js';
-import { NotFoundError, BadRequestError, ForbiddenError } from '../../shared/errors/index.js';
+import { NotFoundError, BadRequestError, ForbiddenError, ConflictError } from '../../shared/errors/index.js';
 import {
   createPaginatedResponse,
   buildPaginationArgs,
-  parseMonthFilter,
 } from '../../shared/utils/pagination.js';
+import { alignInstallmentDates, calendarDay, calendarParts, invoiceDueDate, invoicePeriod, monthRange, openInvoiceStart, periodDateFilter, previousMonth, type DateFilter } from '../../shared/utils/calendar-range.js';
 import { CategoryType, getCategoriesByType, getCategoryColor, AccountType, TransactionType, CATEGORY_NAME_DISPLAY } from '../../shared/enums/index.js';
 import { CategoryName } from '../../shared/enums/index.js';
 import { isCustomCategoryName, toCustomCategoryId, toCustomCategoryName } from '../../shared/utils/categoryHelpers.js';
 import { executeRecurringTransaction } from '../recurring-transactions/recurring-transactions.service.js';
-import { applyTransfer, applyAllocation, applyDeallocation, recalculateCreditCardLimit, updateBalanceForNormalTransaction } from '../../shared/services/balance.service.js';
+import { isUniqueViolation } from './idempotency.js';
+import { transactionsForAccount } from './account-filter.js';
+import { clientAttachmentUrl, invoicePaymentCardId, isInvoicePayment, notInvoicePayment, notInvoicePaymentSql } from './invoice-payment.js';
+import { computeInvoiceBreakdown } from './invoice-totals.js';
+import { isAccountInScope, type ScopeMember } from './account-scope.js';
+import { applyTransfer, applyAllocation, applyDeallocation, recalculateCreditCardLimit, recalculateCreditCardLimits, updateBalanceForNormalTransaction } from '../../shared/services/balance.service.js';
+import {
+  calculateBalanceChange,
+  invoicePaymentChanges,
+  paymentTracksSettledPurchases,
+  planTransactionUpdateBalanceChanges,
+  undoInvoicePaymentChanges,
+} from '../../shared/services/balance-math.js';
 import type {
   CreateTransactionInput,
   UpdateTransactionInput,
@@ -18,24 +31,23 @@ import type {
   TransactionSummaryQuery,
   BatchCreateTransactionsInput,
   BatchDeleteTransactionsInput,
+  InstallmentDeleteScope,
   PayInvoiceInput,
-  CreditCardInvoiceParams,
   UndoPaymentParams,
 } from './transactions.schema.js';
+import { selectedCategoryNames } from './transactions.schema.js';
 
 /**
- * Calculate balance change for a transaction based on account type and income/expense
- * @param amount Transaction amount (always positive)
- * @param isIncome True for INCOME, false for EXPENSE
- * @param accountType Account type (CREDIT for credit cards, others for bank accounts)
- * @returns Positive number to increment, negative number to decrement
+ * Run the budget alert check in the background (see checkBudgetThresholds). Loaded lazily, as
+ * before, and never awaited: errors are logged, the caller's response is not delayed.
  */
-function calculateBalanceChange(amount: number, isIncome: boolean, accountType: string): number {
-  const isCreditCard = accountType === AccountType.CREDIT;
-  if (isCreditCard) {
-    return isIncome ? -amount : amount;
-  }
-  return isIncome ? amount : -amount;
+function queueBudgetThresholdCheck(
+  caller: string,
+  ...args: [householdId: string, categoryName: string, date: Date, amount: number, type: 'INCOME' | 'EXPENSE']
+): void {
+  import('../notifications/budget-notifications.service.js')
+    .then(({ checkBudgetThresholds }) => checkBudgetThresholds(...args))
+    .catch((error) => console.error(`[${caller}] Error checking budget thresholds:`, error));
 }
 
 /**
@@ -189,7 +201,8 @@ export async function createTransaction(input: CreateTransactionInput, userId?: 
         ...(input.installmentId && { installmentId: input.installmentId }),
         ...(input.installmentNumber && { installmentNumber: input.installmentNumber }),
         ...(input.totalInstallments && { totalInstallments: input.totalInstallments }),
-        ...(input.attachmentUrl && { attachmentUrl: input.attachmentUrl }),
+        ...(clientAttachmentUrl(input.attachmentUrl) && { attachmentUrl: clientAttachmentUrl(input.attachmentUrl) }),
+        ...(input.clientId && { clientId: input.clientId }),
       },
       include: {
         account: {
@@ -236,51 +249,10 @@ export async function createTransaction(input: CreateTransactionInput, userId?: 
           throw new BadRequestError(`User ${split.userId} must be an EDITOR or OWNER to participate in splits`);
         }
         
-        // Get user's personal household to check for shared accounts
-        const userMemberships = await tx.householdMember.findMany({
-          where: { userId: split.userId },
-          include: { household: true },
-          orderBy: { createdAt: 'asc' },
-          take: 1,
-        });
-        
-        const personalHousehold = userMemberships[0]?.household;
-        if (!personalHousehold) {
-          throw new BadRequestError(`User ${split.userId} does not have a personal household`);
-        }
-        
-        // Check if member has shared accounts available
-        const sharedIds = member.sharedAccountIds;
-        const hasSpecificSharedAccounts = Array.isArray(sharedIds) && sharedIds.length > 0 && sharedIds.every((id: unknown) => typeof id === 'string');
-        
-        let availableAccounts: Array<{ id: string }> = [];
-        if (hasSpecificSharedAccounts) {
-          // Check specific shared account IDs
-          availableAccounts = await tx.account.findMany({
-            where: {
-              id: { in: sharedIds as string[] },
-              householdId: personalHousehold.id,
-              isActive: true,
-              type: { in: ['CHECKING', 'SAVINGS', 'CREDIT', 'CASH'] }, // Only these types can be used for splits
-            },
-            select: { id: true },
-          });
-        } else if (member.allowPersonalAccountAccess) {
-          // Check all personal accounts if allowPersonalAccountAccess is enabled
-          availableAccounts = await tx.account.findMany({
-            where: {
-              householdId: personalHousehold.id,
-              isActive: true,
-              type: { in: ['CHECKING', 'SAVINGS', 'CREDIT', 'CASH'] },
-            },
-            select: { id: true },
-          });
-        }
-        
-        if (availableAccounts.length === 0) {
-          throw new BadRequestError(`User ${split.userId} must have at least one shared account or credit card to participate in splits. Please share an account in your account settings.`);
-        }
-        
+        // A member who has not shared any account can still be part of a split: when the
+        // transaction is paid, their share comes out of the transaction's own account (the
+        // payer covers it) instead of failing the whole expense.
+
         await tx.transactionSplit.create({
           data: {
             transactionId: transaction.id,
@@ -290,6 +262,13 @@ export async function createTransaction(input: CreateTransactionInput, userId?: 
           },
         });
       }
+    }
+
+    // Cards whose limit this write changes. Unpaid purchases consume the limit too, so the
+    // transaction's own card is recalculated whether or not it is paid.
+    const cardsToRecalculate = new Set<string>();
+    if (account?.type === AccountType.CREDIT && accountId) {
+      cardsToRecalculate.add(accountId);
     }
 
     // Update account balance only if transaction is paid
@@ -353,10 +332,8 @@ export async function createTransaction(input: CreateTransactionInput, userId?: 
               select: { sharedAccountIds: true, allowPersonalAccountAccess: true },
             });
             
-            if (!member) continue;
-            
             // Find an available shared account for this member
-            const sharedIds = member.sharedAccountIds;
+            const sharedIds = member?.sharedAccountIds;
             const hasSpecificSharedAccounts = Array.isArray(sharedIds) && sharedIds.length > 0 && sharedIds.every((id: unknown) => typeof id === 'string');
             
             if (hasSpecificSharedAccounts) {
@@ -373,7 +350,7 @@ export async function createTransaction(input: CreateTransactionInput, userId?: 
                 ],
               });
               memberAccount = accounts[0] || null;
-            } else if (member.allowPersonalAccountAccess) {
+            } else if (member?.allowPersonalAccountAccess) {
               // Try to find any personal account
               const accounts = await tx.account.findMany({
                 where: {
@@ -389,6 +366,13 @@ export async function createTransaction(input: CreateTransactionInput, userId?: 
             }
           }
           
+          // No shared account for this member: their share comes out of the transaction's own
+          // account, recorded in this household (deleteTransaction looks for it here too).
+          const splitHouseholdId = memberAccount ? personalHousehold.id : householdId;
+          if (!memberAccount) {
+            memberAccount = account;
+          }
+
           if (memberAccount) {
             // Create transaction for this member's split
             const splitAmount = split.amount;
@@ -397,7 +381,7 @@ export async function createTransaction(input: CreateTransactionInput, userId?: 
             // Create the split transaction
             await tx.transaction.create({
               data: {
-                householdId: personalHousehold.id,
+                householdId: splitHouseholdId,
                 type: transactionType,
                 accountId: memberAccount.id,
                 categoryName,
@@ -412,10 +396,9 @@ export async function createTransaction(input: CreateTransactionInput, userId?: 
             
             // Update member's account balance
             await updateBalanceForNormalTransaction(tx, memberAccount.id, splitBalanceChange);
-            
-            // Recalculate credit card limit if it's a credit card
+
             if (memberAccount.type === AccountType.CREDIT) {
-              await recalculateCreditCardLimit(tx, memberAccount.id);
+              cardsToRecalculate.add(memberAccount.id);
             }
           }
         }
@@ -428,13 +411,10 @@ export async function createTransaction(input: CreateTransactionInput, userId?: 
         
         // Use helper function to ensure totalBalance = availableBalance + allocatedBalance
         await updateBalanceForNormalTransaction(tx, accountId, balanceChange);
-
-        // Recalculate credit card limit if it's a credit card
-        if (account.type === AccountType.CREDIT && accountId) {
-          await recalculateCreditCardLimit(tx, accountId);
-        }
       }
     }
+
+    await recalculateCreditCardLimits(tx, cardsToRecalculate);
 
     return transaction;
   });
@@ -481,23 +461,87 @@ export async function createTransaction(input: CreateTransactionInput, userId?: 
 
   // Check budget thresholds and create notifications if needed (async, don't block)
   // Only check for expense transactions with a category
+  // Fire-and-forget: alerts are notifications read later, so the response does not wait for
+  // them, and a failure is only logged (it never fails the transaction).
   if (transactionType === TransactionType.EXPENSE && categoryName && isPaid) {
-    try {
-      const { checkBudgetThresholds } = await import('../notifications/budget-notifications.service.js');
-      await checkBudgetThresholds(
-        householdId,
-        categoryName,
-        date,
-        amount,
-        transactionType
-      );
-    } catch (error) {
-      // Log error but don't fail transaction creation if notification fails
-      console.error('[createTransaction] Error checking budget thresholds:', error);
-    }
+    queueBudgetThresholdCheck('createTransaction', householdId, categoryName, date, amount, transactionType);
   }
 
   return convertedResult;
+}
+
+/**
+ * Which endpoint created a transaction. A clientId replayed on a different endpoint is a client
+ * bug, so it is rejected instead of silently returning an unrelated transaction.
+ */
+export type ClientIdKind = 'transaction' | 'transfer' | 'allocation' | 'deallocation';
+
+const INVOICE_PAYMENT_PREFIX = 'invoice_pay:';
+
+function matchesClientIdKind(
+  row: { type: TransactionType | string; amount: Prisma.Decimal; attachmentUrl: string | null },
+  kind: ClientIdKind
+): boolean {
+  switch (kind) {
+    case 'transaction':
+      return (row.type === TransactionType.INCOME || row.type === TransactionType.EXPENSE)
+        && !row.attachmentUrl?.startsWith(INVOICE_PAYMENT_PREFIX);
+    case 'transfer':
+      return row.type === TransactionType.TRANSFER;
+    case 'allocation':
+      return row.type === TransactionType.ALLOCATION && row.amount.isPositive();
+    case 'deallocation':
+      return row.type === TransactionType.ALLOCATION && row.amount.isNegative();
+  }
+}
+
+/**
+ * Find a transaction previously created with this idempotency key, in the same shape as
+ * getTransaction. Scoped to the household, so callers must authorize the household first.
+ */
+export async function findTransactionByClientId(householdId: string, clientId: string, kind: ClientIdKind) {
+  const row = await prisma.transaction.findUnique({
+    where: { householdId_clientId: { householdId, clientId } },
+    select: { id: true, type: true, amount: true, attachmentUrl: true },
+  });
+  if (!row) return null;
+  if (!matchesClientIdKind(row, kind)) {
+    throw new ConflictError('clientId was already used for a different kind of transaction');
+  }
+  return getTransaction(row.id);
+}
+
+/**
+ * Find an invoice payment previously made with this idempotency key, in the payCreditCardInvoice
+ * response shape. The invoice snapshot fields describe the moment of the original payment and
+ * are not recomputed, so they are null on a replay.
+ */
+export async function findInvoicePaymentByClientId(householdId: string, creditCardId: string, clientId: string) {
+  const paymentTransaction = await prisma.transaction.findUnique({
+    where: { householdId_clientId: { householdId, clientId } },
+  });
+  if (!paymentTransaction) return null;
+  if (!paymentTransaction.attachmentUrl?.startsWith(`${INVOICE_PAYMENT_PREFIX}${creditCardId}:`)) {
+    throw new ConflictError('clientId was already used for a different kind of transaction');
+  }
+  const [creditCardAccount, sourceAccount] = await Promise.all([
+    prisma.account.findFirst({ where: { id: creditCardId, householdId } }),
+    paymentTransaction.accountId
+      ? prisma.account.findFirst({ where: { id: paymentTransaction.accountId, householdId } })
+      : null,
+  ]);
+  if (!creditCardAccount || !sourceAccount) {
+    throw new NotFoundError('Credit card account');
+  }
+  return {
+    paymentTransaction,
+    creditCardAccount,
+    sourceAccount,
+    invoiceTotal: null,
+    previousBalance: null,
+    currentExpenses: null,
+    paidAmount: paymentTransaction.amount.toNumber(),
+  };
 }
 
 /**
@@ -601,7 +645,6 @@ export async function listTransactions(query: ListTransactionsQuery) {
   const {
     householdId,
     accountId,
-    categoryName,
     type,
     month,
     startDate,
@@ -610,23 +653,15 @@ export async function listTransactions(query: ListTransactionsQuery) {
     cursor,
     limit,
   } = query;
+  const categoryNames = selectedCategoryNames(query);
 
-  // Build date filter
-  let dateFilter: { gte?: Date; lte?: Date } | undefined;
-  if (month) {
-    const { start, end } = parseMonthFilter(month);
-    dateFilter = { gte: start, lte: end };
-  } else if (startDate || endDate) {
-    dateFilter = {};
-    if (startDate) dateFilter.gte = startDate;
-    if (endDate) dateFilter.lte = endDate;
-  }
+  const dateFilter = periodDateFilter(month, startDate, endDate);
 
   // Build where clause
   const where: Prisma.TransactionWhereInput = {
     householdId,
-    ...(accountId && { accountId }),
-    ...(categoryName && { categoryName }),
+    ...(accountId && { AND: [transactionsForAccount(accountId)] }),
+    ...(categoryNames && { categoryName: { in: categoryNames } }),
     // Support TransactionType filter (TRANSFER, ALLOCATION, INCOME, EXPENSE)
     ...(type && {
       type: type as TransactionType,
@@ -659,37 +694,24 @@ export async function listTransactions(query: ListTransactionsQuery) {
     }),
   };
 
-  // Get transactions with pagination
+  // Get transactions with pagination. Only splits are included: the iOS, Android and web
+  // clients read the flat account ids and never the nested account/fromAccount/toAccount/
+  // relatedAccount objects or splits[].user, which cost one extra query each per page.
   const paginationArgs = buildPaginationArgs({ cursor, limit });
-  const transactions = await prisma.transaction.findMany({
-    where,
-    ...paginationArgs,
-    include: {
-      account: {
-        select: { id: true, name: true, type: true },
+  // The web shows `total` on every page, so it is still counted (in parallel with the page).
+  const [transactions, total] = await Promise.all([
+    prisma.transaction.findMany({
+      where,
+      ...paginationArgs,
+      include: {
+        splits: true,
       },
-      splits: {
-        include: {
-          user: {
-            select: { id: true, email: true, displayName: true },
-          },
-        },
-      },
-      fromAccount: {
-        select: { id: true, name: true, type: true },
-      },
-      toAccount: {
-        select: { id: true, name: true, type: true },
-      },
-      relatedAccount: {
-        select: { id: true, name: true, type: true },
-      },
-    },
-    orderBy: [{ date: 'desc' }, { createdAt: 'desc' }],
-  });
-
-  // Get total count for the filters
-  const total = await prisma.transaction.count({ where });
+      // `id` breaks ties: a batch import writes every row with the same createdAt, and without a
+      // unique last key the order among them is unstable, so the id cursor skipped and repeated rows.
+      orderBy: [{ date: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }],
+    }),
+    prisma.transaction.count({ where }),
+  ]);
 
   // Convert Prisma.Decimal to number for JSON serialization
   const convertedTransactions = transactions.map(t => ({
@@ -705,12 +727,59 @@ export async function listTransactions(query: ListTransactionsQuery) {
 }
 
 /**
+ * Reject a balance change on any account the household can no longer reach: a member's personal
+ * account after they left or stopped sharing it (see account-scope.ts). Unknown ids are skipped,
+ * since a deleted account has no balance left to change.
+ */
+async function assertAccountsInScope(
+  client: Prisma.TransactionClient | typeof prisma,
+  householdId: string,
+  accountIds: Array<string | null | undefined>,
+  actingUserId?: string
+): Promise<void> {
+  const ids = [...new Set(accountIds.filter((id): id is string => !!id))];
+  if (ids.length === 0) return;
+
+  const accounts = await client.account.findMany({
+    where: { id: { in: ids } },
+    select: { id: true, householdId: true },
+  });
+  const foreign = accounts.filter((a) => a.householdId !== householdId);
+  if (foreign.length === 0) return;
+
+  const members = await client.householdMember.findMany({
+    where: { householdId },
+    select: { userId: true, sharedAccountIds: true, allowPersonalAccountAccess: true },
+  });
+  const memberships = await client.householdMember.findMany({
+    where: { userId: { in: members.map((m) => m.userId) } },
+    orderBy: { createdAt: 'asc' },
+    select: { userId: true, householdId: true },
+  });
+  const personalHouseholdOf = new Map<string, string>();
+  for (const m of memberships) {
+    if (!personalHouseholdOf.has(m.userId)) personalHouseholdOf.set(m.userId, m.householdId);
+  }
+  const scopeMembers: ScopeMember[] = members.map((m) => ({
+    ...m,
+    personalHouseholdId: personalHouseholdOf.get(m.userId) ?? null,
+  }));
+
+  for (const account of foreign) {
+    if (!isAccountInScope(account, householdId, scopeMembers, actingUserId)) {
+      throw new ForbiddenError('This transaction uses an account that is no longer shared with this household');
+    }
+  }
+}
+
+/**
  * Update transaction
  */
 export async function updateTransaction(
   transactionId: string,
   householdId: string,
-  input: UpdateTransactionInput
+  input: UpdateTransactionInput,
+  actingUserId?: string
 ) {
   const existingTransaction = await prisma.transaction.findFirst({
     where: { id: transactionId, householdId },
@@ -751,16 +820,11 @@ export async function updateTransaction(
   const newAccountId = input.accountId ?? oldAccountId;
   const oldPaid = existingTransaction.paid !== false; // undefined or true = paid
   const newPaid = input.paid !== undefined ? input.paid : oldPaid;
-  const accountChanged = newAccountId !== oldAccountId;
-  const amountChanged = newAmount !== oldAmount;
   const paidChanged = oldPaid !== newPaid;
   const oldCategoryName = input.categoryName ?? existingTransaction.categoryName ?? CategoryName.OTHER_EXPENSES;
   const newCategoryName = input.categoryName ?? oldCategoryName;
   const oldType = existingTransaction.type;
   const newType = input.type ?? oldType;
-  const typeChanged = newType !== oldType;
-  const oldIsIncome = oldType === TransactionType.INCOME;
-  const newIsIncome = newType === TransactionType.INCOME;
 
   // Get account types for balance calculation
   let oldAccountType: string | null = null;
@@ -776,66 +840,21 @@ export async function updateTransaction(
     newAccountType = oldAccountType;
   }
 
+  // Reverse/apply/adjust the balance effect (type, paid, account and amount changes;
+  // see planTransactionUpdateBalanceChanges for the case analysis)
+  const balanceChanges = planTransactionUpdateBalanceChanges(
+    { accountId: oldAccountId, accountType: oldAccountType, type: oldType, amount: oldAmount, paid: oldPaid },
+    { accountId: newAccountId, accountType: newAccountType, type: newType, amount: newAmount, paid: newPaid }
+  );
+  // Metadata edits stay allowed; only a change that moves money must stay inside the household
+  await assertAccountsInScope(prisma, householdId, balanceChanges.map((c) => c.accountId), actingUserId);
+
+  const attachmentUrl = clientAttachmentUrl(input.attachmentUrl, existingTransaction.attachmentUrl);
+
   // Update transaction and adjust balances
   const result = await prisma.$transaction(async (tx: Prisma.TransactionClient) => {
-    // Case 1: Type changed (INCOME <-> EXPENSE) - need to reverse old balance and apply new balance
-    // This handles type change alone or with other changes
-    if (typeChanged && oldAccountId && oldAccountType && oldCategoryName) {
-      // Reverse old balance if it was paid
-      if (oldPaid) {
-        const reverseChange = -calculateBalanceChange(oldAmount, oldIsIncome, oldAccountType);
-        await updateBalanceForNormalTransaction(tx, oldAccountId, reverseChange);
-      }
-      
-      // Apply new balance if it should be paid
-      if (newPaid) {
-        // Use new account if changed, otherwise use old account
-        const finalAccountId = accountChanged ? (newAccountId || oldAccountId) : oldAccountId;
-        const finalAccountType = accountChanged ? (newAccountType || oldAccountType) : oldAccountType;
-        const finalAmount = amountChanged ? newAmount : oldAmount;
-        if (finalAccountId && finalAccountType) {
-          const balanceChange = calculateBalanceChange(finalAmount, newIsIncome, finalAccountType);
-          await updateBalanceForNormalTransaction(tx, finalAccountId, balanceChange);
-        }
-      }
-    }
-    // Case 2: Only paid status changed (no amount, account, or type change)
-    else if (paidChanged && !amountChanged && !accountChanged && !typeChanged && oldAccountId && oldAccountType && oldCategoryName) {
-      if (oldPaid && !newPaid) {
-        const reverseChange = -calculateBalanceChange(oldAmount, oldIsIncome, oldAccountType);
-        await updateBalanceForNormalTransaction(tx, oldAccountId, reverseChange);
-      } else if (!oldPaid && newPaid) {
-        const balanceChange = calculateBalanceChange(oldAmount, oldIsIncome, oldAccountType);
-        await updateBalanceForNormalTransaction(tx, oldAccountId, balanceChange);
-      }
-    }
-    // Case 3: Account changed (no type change)
-    else if (accountChanged && !typeChanged) {
-      if (oldPaid && oldAccountId && oldAccountType && oldCategoryName) {
-        const reverseChange = -calculateBalanceChange(oldAmount, oldIsIncome, oldAccountType);
-        await updateBalanceForNormalTransaction(tx, oldAccountId, reverseChange);
-      }
-      if (newPaid && newAccountId && newAccountType && newCategoryName) {
-        const balanceChange = calculateBalanceChange(newAmount, oldIsIncome, newAccountType);
-        await updateBalanceForNormalTransaction(tx, newAccountId, balanceChange);
-      }
-    }
-    // Case 4: Amount changed (no account or type change)
-    else if (amountChanged && !accountChanged && !typeChanged && oldAccountId && oldAccountType && oldCategoryName) {
-      if (oldPaid && newPaid) {
-        const oldBalanceChange = calculateBalanceChange(oldAmount, oldIsIncome, oldAccountType);
-        const newBalanceChange = calculateBalanceChange(newAmount, oldIsIncome, oldAccountType);
-        const difference = newBalanceChange - oldBalanceChange;
-        if (difference !== 0) {
-          await updateBalanceForNormalTransaction(tx, oldAccountId, difference);
-        }
-      } else if (oldPaid && !newPaid) {
-        const reverseChange = -calculateBalanceChange(oldAmount, oldIsIncome, oldAccountType);
-        await updateBalanceForNormalTransaction(tx, oldAccountId, reverseChange);
-      } else if (!oldPaid && newPaid) {
-        const balanceChange = calculateBalanceChange(newAmount, oldIsIncome, oldAccountType);
-        await updateBalanceForNormalTransaction(tx, oldAccountId, balanceChange);
-      }
+    for (const { accountId, change } of balanceChanges) {
+      await updateBalanceForNormalTransaction(tx, accountId, change);
     }
 
     // Update transaction
@@ -854,7 +873,7 @@ export async function updateTransaction(
         ...(input.installmentId !== undefined && { installmentId: input.installmentId }),
         ...(input.installmentNumber !== undefined && { installmentNumber: input.installmentNumber }),
         ...(input.totalInstallments !== undefined && { totalInstallments: input.totalInstallments }),
-        ...(input.attachmentUrl !== undefined && { attachmentUrl: input.attachmentUrl }),
+        ...(attachmentUrl !== undefined && { attachmentUrl }),
       },
       include: {
         account: {
@@ -863,10 +882,8 @@ export async function updateTransaction(
       },
     });
 
-    // Recalculate credit card limit if transaction is on a credit card
-    if (transaction.account?.type === AccountType.CREDIT) {
-      await recalculateCreditCardLimit(tx, transaction.account.id);
-    }
+    // Moving a purchase between cards changes both limits, paid or not
+    await recalculateCreditCardLimits(tx, [oldAccountId, newAccountId]);
 
     return transaction;
   });
@@ -982,20 +999,8 @@ export async function updateTransaction(
     : TransactionType.EXPENSE;
   
   if (finalTransactionType === TransactionType.EXPENSE && finalCategoryName && newPaid) {
-    try {
-      const { checkBudgetThresholds } = await import('../notifications/budget-notifications.service.js');
-      const transactionDate = input.date ? new Date(input.date) : existingTransaction.date;
-      await checkBudgetThresholds(
-        householdId,
-        finalCategoryName,
-        transactionDate,
-        newAmount,
-        finalTransactionType
-      );
-    } catch (error) {
-      // Log error but don't fail transaction update if notification fails
-      console.error('[updateTransaction] Error checking budget thresholds:', error);
-    }
+    const transactionDate = input.date ? new Date(input.date) : existingTransaction.date;
+    queueBudgetThresholdCheck('updateTransaction', householdId, finalCategoryName, transactionDate, newAmount, finalTransactionType);
   }
 
   return convertedResult;
@@ -1004,7 +1009,7 @@ export async function updateTransaction(
 /**
  * Delete transaction and revert account balance
  */
-export async function deleteTransaction(transactionId: string, householdId: string) {
+export async function deleteTransaction(transactionId: string, householdId: string, actingUserId?: string) {
   const transaction = await prisma.transaction.findFirst({
     where: { id: transactionId, householdId },
     include: {
@@ -1025,6 +1030,15 @@ export async function deleteTransaction(transactionId: string, householdId: stri
     throw new NotFoundError('Transaction');
   }
 
+  // An invoice payment moves money out of the source account AND pays down the card, flipping the
+  // purchases it settles to paid. The generic path below would only refund the source account, so
+  // deleting a payment from any list runs the same undo as the invoice screen.
+  const paidCardId = invoicePaymentCardId(transaction.attachmentUrl);
+  if (paidCardId) {
+    await undoCreditCardPayment({ accountId: paidCardId, transactionId }, householdId, actingUserId);
+    return;
+  }
+
   // Delete transaction and revert balance
   // For TRANSFER and ALLOCATION, use BalanceService to revert
   // For INCOME/EXPENSE, use calculateBalanceChange
@@ -1032,6 +1046,17 @@ export async function deleteTransaction(transactionId: string, householdId: stri
   const transactionType = transaction.type || TransactionType.INCOME; // Default to INCOME for legacy transactions
   const isSplit = transaction.isSplit === true && transaction.splits && transaction.splits.length > 0;
   
+  // Reverting a paid transaction moves money back, so every account it touches must still be
+  // reachable from this household. Unpaid ones never moved money and can always be deleted.
+  if (wasPaid) {
+    await assertAccountsInScope(
+      prisma,
+      householdId,
+      [transaction.accountId, transaction.fromAccountId, transaction.toAccountId, transaction.relatedEntityId],
+      actingUserId
+    );
+  }
+
   if (wasPaid) {
     if (transactionType === TransactionType.TRANSFER && transaction.fromAccountId && transaction.toAccountId) {
       // Reverse transfer: move balance back
@@ -1052,9 +1077,24 @@ export async function deleteTransaction(transactionId: string, householdId: stri
       await prisma.$transaction(async (tx: Prisma.TransactionClient) => {
         // Find individual split transactions in personal households
         // They have notes containing "Split da transação {transactionId}"
+        // Only look where createTransaction put them: the personal household (oldest membership)
+        // of each split participant, never across every household
         const splitNotePattern = `Split da transação ${transactionId}`;
+        const participantIds = transaction.splits.map((split) => split.userId);
+        const participantMemberships = await tx.householdMember.findMany({
+          where: { userId: { in: participantIds } },
+          orderBy: { createdAt: 'asc' },
+          select: { userId: true, householdId: true },
+        });
+        const personalHouseholdIds = new Map<string, string>();
+        for (const m of participantMemberships) {
+          if (!personalHouseholdIds.has(m.userId)) personalHouseholdIds.set(m.userId, m.householdId);
+        }
         const splitTransactions = await tx.transaction.findMany({
           where: {
+            // A share the payer covered (member without a shared account) lives in this household
+            householdId: { in: [...new Set([...personalHouseholdIds.values(), householdId])] },
+            isSplit: false,
             notes: {
               contains: splitNotePattern,
             },
@@ -1065,6 +1105,10 @@ export async function deleteTransaction(transactionId: string, householdId: stri
             },
           },
         });
+
+        // Each participant's share came out of their personal account: only revert it while
+        // that account is still shared with this household
+        await assertAccountsInScope(tx, householdId, splitTransactions.map((t) => t.accountId), actingUserId);
 
         // Revert balance for each participant's account
         for (const splitTransaction of splitTransactions) {
@@ -1136,6 +1180,10 @@ export async function deleteTransaction(transactionId: string, householdId: stri
         });
       }
       await tx.transaction.delete({ where: { id: transactionId } });
+      // An unpaid purchase still consumed the card limit: give it back
+      if (transaction.account?.type === AccountType.CREDIT) {
+        await recalculateCreditCardLimit(tx, transaction.accountId!);
+      }
     });
   }
 }
@@ -1150,8 +1198,40 @@ export async function batchCreateTransactions(input: BatchCreateTransactionsInpu
   }
   const householdId = input.householdId;
 
-  const { transactions: transactionsData } = input;
+  const { transactions: requested } = input;
 
+  // Rows whose clientId already exists were created by an earlier attempt of this batch: skip
+  // them so a retry only creates what is missing and never applies a balance change twice.
+  // Two identical batches racing past this lookup: the loser's createMany hits the unique
+  // constraint, rolls back, and is retried once against the now-visible rows.
+  for (let attempt = 0; ; attempt++) {
+    const clientIds = requested.flatMap((t) => (t.clientId ? [t.clientId] : []));
+    const existing = clientIds.length
+      ? await prisma.transaction.findMany({
+          where: { householdId, clientId: { in: clientIds } },
+          select: { clientId: true, type: true },
+        })
+      : [];
+    if (existing.some((t) => t.type !== TransactionType.INCOME && t.type !== TransactionType.EXPENSE)) {
+      throw new ConflictError('clientId was already used for a different kind of transaction');
+    }
+    const existingIds = new Set(existing.map((t) => t.clientId));
+    const pending = requested.filter((t) => !t.clientId || !existingIds.has(t.clientId));
+    const replayed = requested.length - pending.length;
+    if (pending.length === 0) {
+      return { count: 0, replayed };
+    }
+
+    try {
+      const { count } = await createBatchRows(householdId, pending);
+      return { count, replayed };
+    } catch (err) {
+      if (attempt > 0 || clientIds.length === 0 || !isUniqueViolation(err)) throw err;
+    }
+  }
+}
+
+async function createBatchRows(householdId: string, transactionsData: BatchCreateTransactionsInput['transactions']) {
   // Verify all accounts
   const accountIds = [...new Set(transactionsData.map((t: { accountId: string }) => t.accountId))];
 
@@ -1161,6 +1241,29 @@ export async function batchCreateTransactions(input: BatchCreateTransactionsInpu
 
   if (accounts.length !== accountIds.length) {
     throw new BadRequestError('One or more accounts not found');
+  }
+
+  // One installment per invoice on a card with a closing day (fdbk #221): the clients date
+  // installment k as "purchase + k months", which can put two installments in one invoice.
+  transactionsData = transactionsData.slice();
+  const closingDayById = new Map(
+    accounts.filter((a) => a.type === 'CREDIT' && a.closingDay).map((a) => [a.id, a.closingDay!])
+  );
+  const installmentGroups = new Map<string, number[]>();
+  transactionsData.forEach((t, i) => {
+    if (!t.installmentId || !t.installmentNumber || !closingDayById.has(t.accountId)) return;
+    const key = `${t.accountId}:${t.installmentId}`;
+    installmentGroups.set(key, [...(installmentGroups.get(key) ?? []), i]);
+  });
+  for (const indexes of installmentGroups.values()) {
+    const rows = indexes.map((i) => transactionsData[i]!);
+    const dates = alignInstallmentDates(
+      rows.map((r) => ({ date: r.date, installmentNumber: r.installmentNumber! })),
+      closingDayById.get(rows[0]!.accountId)
+    );
+    indexes.forEach((i, k) => {
+      transactionsData[i] = { ...transactionsData[i]!, date: dates[k]! };
+    });
   }
 
   // Resolve type (and isIncome) for each row: from custom categories or system enum
@@ -1200,7 +1303,7 @@ export async function batchCreateTransactions(input: BatchCreateTransactionsInpu
   // Execute batch creation
   const result = await prisma.$transaction(async (tx: Prisma.TransactionClient) => {
     const created = await tx.transaction.createMany({
-      data: transactionsData.map((t: { accountId: string; categoryName: string; amount: number; description?: string; date: Date; notes?: string; paid: boolean; recurringTransactionId?: string; installmentId?: string; installmentNumber?: number; totalInstallments?: number }) => {
+      data: transactionsData.map((t) => {
         const isInc = isIncomeForCategory(t.categoryName);
         return {
           householdId,
@@ -1216,33 +1319,19 @@ export async function batchCreateTransactions(input: BatchCreateTransactionsInpu
           ...(t.installmentId && { installmentId: t.installmentId }),
           ...(t.installmentNumber && { installmentNumber: t.installmentNumber }),
           ...(t.totalInstallments && { totalInstallments: t.totalInstallments }),
+          ...(t.clientId && { clientId: t.clientId }),
         };
       }),
     });
 
     // Update all account balances (only for paid transactions)
     // Use centralized balance update function to ensure consistency
-    if (balanceChanges.size > 0) {
-      // Get account types for credit card limit recalculation
-      const accountIds = Array.from(balanceChanges.keys());
-      const accounts = await tx.account.findMany({
-        where: { id: { in: accountIds } },
-        select: { id: true, type: true },
-      });
-      const accountTypeMap = new Map(accounts.map(a => [a.id, a.type]));
-      
-      await Promise.all(
-        Array.from(balanceChanges.entries()).map(async ([accountId, change]) => {
-          await updateBalanceForNormalTransaction(tx, accountId, change);
-          
-          // Recalculate credit card limit if it's a credit card
-          const accountType = accountTypeMap.get(accountId);
-          if (accountType === AccountType.CREDIT) {
-            await recalculateCreditCardLimit(tx, accountId);
-          }
-        })
-      );
+    for (const [accountId, change] of balanceChanges) {
+      await updateBalanceForNormalTransaction(tx, accountId, change);
     }
+
+    // Once per card, paid or not: unpaid purchases (e.g. future installments) consume the limit too
+    await recalculateCreditCardLimits(tx, accountIds);
 
     return { count: created.count };
   });
@@ -1253,7 +1342,7 @@ export async function batchCreateTransactions(input: BatchCreateTransactionsInpu
 /**
  * Batch delete transactions
  */
-export async function batchDeleteTransactions(input: BatchDeleteTransactionsInput) {
+export async function batchDeleteTransactions(input: BatchDeleteTransactionsInput, actingUserId?: string) {
   const { householdId, transactionIds } = input;
 
   // Get all transactions to calculate balance reversals
@@ -1289,6 +1378,8 @@ export async function batchDeleteTransactions(input: BatchDeleteTransactionsInpu
     }
   }
 
+  await assertAccountsInScope(prisma, householdId, Array.from(balanceReversals.keys()), actingUserId);
+
   // Execute batch deletion
   const result = await prisma.$transaction(async (tx: Prisma.TransactionClient) => {
     // Delete all transactions
@@ -1300,27 +1391,12 @@ export async function batchDeleteTransactions(input: BatchDeleteTransactionsInpu
 
     // Revert all account balances (only for paid transactions)
     // Use centralized balance update function to ensure consistency
-    if (balanceReversals.size > 0) {
-      // Get account types for credit card limit recalculation
-      const accountIds = Array.from(balanceReversals.keys());
-      const accounts = await tx.account.findMany({
-        where: { id: { in: accountIds } },
-        select: { id: true, type: true },
-      });
-      const accountTypeMap = new Map(accounts.map(a => [a.id, a.type]));
-      
-      await Promise.all(
-        Array.from(balanceReversals.entries()).map(async ([accountId, change]) => {
-          await updateBalanceForNormalTransaction(tx, accountId, change);
-          
-          // Recalculate credit card limit if it's a credit card
-          const accountType = accountTypeMap.get(accountId);
-          if (accountType === AccountType.CREDIT) {
-            await recalculateCreditCardLimit(tx, accountId);
-          }
-        })
-      );
+    for (const [accountId, change] of balanceReversals) {
+      await updateBalanceForNormalTransaction(tx, accountId, change);
     }
+
+    // Once per card, paid or not: deleted unpaid purchases give their limit back too
+    await recalculateCreditCardLimits(tx, transactions.map((t) => t.accountId));
 
     return { count: deleted.count };
   });
@@ -1329,75 +1405,108 @@ export async function batchDeleteTransactions(input: BatchDeleteTransactionsInpu
 }
 
 /**
+ * Rows of one installment purchase (fdbk #234). The installmentId is client-generated (the web
+ * uses a timestamp), so it is only trusted inside the anchor's household and account.
+ */
+export function installmentGroupWhere(
+  anchor: { householdId: string; accountId: string | null; installmentId: string; installmentNumber: number | null },
+  scope: InstallmentDeleteScope
+): Prisma.TransactionWhereInput {
+  return {
+    householdId: anchor.householdId,
+    accountId: anchor.accountId,
+    installmentId: anchor.installmentId,
+    ...(scope === 'subsequent' && anchor.installmentNumber != null && {
+      installmentNumber: { gte: anchor.installmentNumber },
+    }),
+  };
+}
+
+/**
+ * Delete a whole installment purchase (or the anchor and the installments after it) in one call
+ * (fdbk #234). Deleting a 33x purchase one row at a time hit the rate limit on the web and the
+ * apps could only delete one installment. Balances and card limits are reverted like
+ * batchDeleteTransactions does; a split row (not created by the installment flows) still goes
+ * through deleteTransaction so its participants' shares are reverted too.
+ */
+export async function deleteInstallmentGroup(
+  transactionId: string,
+  householdId: string,
+  scope: InstallmentDeleteScope,
+  actingUserId?: string
+) {
+  const anchor = await prisma.transaction.findFirst({
+    where: { id: transactionId, householdId },
+    select: { householdId: true, accountId: true, installmentId: true, installmentNumber: true },
+  });
+  if (!anchor) {
+    throw new NotFoundError('Transaction');
+  }
+  if (!anchor.installmentId) {
+    throw new BadRequestError('Transaction is not part of an installment purchase');
+  }
+
+  const rows = await prisma.transaction.findMany({
+    where: installmentGroupWhere({ ...anchor, installmentId: anchor.installmentId }, scope),
+    select: { id: true, isSplit: true },
+  });
+
+  const splitIds = rows.filter((r) => r.isSplit === true).map((r) => r.id);
+  for (const id of splitIds) {
+    await deleteTransaction(id, householdId, actingUserId);
+  }
+
+  const plainIds = rows.filter((r) => r.isSplit !== true).map((r) => r.id);
+  const deleted = plainIds.length
+    ? (await batchDeleteTransactions({ householdId, transactionIds: plainIds }, actingUserId)).count
+    : 0;
+
+  return { count: deleted + splitIds.length };
+}
+
+/**
  * Get transaction summary (income, expenses, balance) for a period
  */
 export async function getTransactionSummary(query: TransactionSummaryQuery) {
   const { householdId, month, startDate, endDate } = query;
 
-  // Build date filter
-  let dateFilter: { gte?: Date; lte?: Date } | undefined;
-  if (month) {
-    const { start, end } = parseMonthFilter(month);
-    dateFilter = { gte: start, lte: end };
-  } else if (startDate || endDate) {
-    dateFilter = {};
-    if (startDate) dateFilter.gte = startDate;
-    if (endDate) dateFilter.lte = endDate;
+  const dateFilter = periodDateFilter(month, startDate, endDate);
+
+  // Routes always resolve it; never run the aggregate across every household.
+  if (!householdId) {
+    throw new BadRequestError('householdId is required');
   }
+  return await sumIncomeAndExpenses(householdId, dateFilter);
+}
 
-  // Get transactions with account information to filter credit cards
-  const transactions = await prisma.transaction.findMany({
-    where: {
-      householdId,
-      ...(dateFilter && { date: dateFilter }),
-    },
-    include: {
-      account: {
-        select: { type: true },
-      },
-    },
-  });
-
-  const incomeCategories = getCategoriesByType(CategoryType.INCOME);
-  const expenseCategories = getCategoriesByType(CategoryType.EXPENSE);
-
-  let income = 0;
-  let expenses = 0;
-
-  for (const t of transactions) {
-    // Exclude transfers and allocations from income/expense calculations
-    if (t.type === TransactionType.TRANSFER || t.type === TransactionType.ALLOCATION) {
-      continue;
-    }
-    
-    // Exclude credit card transactions from P&L calculations
-    // Credit card expenses don't represent actual cash outflow until the invoice is paid
-    // The real expense is recorded when paying the invoice via a bank account transaction
-    if (t.account && t.account.type === AccountType.CREDIT) {
-      continue;
-    }
-    
-    const amount = t.amount.toNumber();
-    // Check by transaction type first (new system)
-    if (t.type === TransactionType.INCOME) {
-      income += amount;
-    } else if (t.type === TransactionType.EXPENSE) {
-      expenses += Math.abs(amount);
-    } else if (t.categoryName) {
-      // Fallback to category-based detection (legacy)
-      if (incomeCategories.includes(t.categoryName as any)) {
-        income += amount;
-      } else if (expenseCategories.includes(t.categoryName as any)) {
-        expenses += Math.abs(amount);
-      }
-    }
-  }
-
+/**
+ * Income/expense totals of a household in one aggregate query.
+ *
+ * Transfers and allocations are left out, card purchases count on their own date and invoice
+ * payments are left out (they only move money to the card; fdbk #170), expenses count by
+ * absolute value, and transactionCount counts every row in the period. The date bounds are
+ * passed exactly as the Prisma filter did.
+ */
+async function sumIncomeAndExpenses(householdId: string, dateFilter?: DateFilter) {
+  const reportable = notInvoicePaymentSql('t');
+  const rows = await prisma.$queryRaw<Array<{ income: string; expenses: string; count: number }>>`
+    SELECT
+      COALESCE(SUM(t."amount") FILTER (WHERE t."type" = 'INCOME' AND ${reportable}), 0)::text AS "income",
+      COALESCE(SUM(ABS(t."amount")) FILTER (WHERE t."type" = 'EXPENSE' AND ${reportable}), 0)::text AS "expenses",
+      COUNT(*)::int AS "count"
+    FROM "transactions" t
+    WHERE t."household_id" = ${householdId}::uuid
+      ${dateFilter?.gte ? Prisma.sql`AND t."date" >= ${dateFilter.gte}` : Prisma.empty}
+      ${dateFilter?.lt ? Prisma.sql`AND t."date" < ${dateFilter.lt}` : Prisma.empty}
+      ${dateFilter?.lte ? Prisma.sql`AND t."date" <= ${dateFilter.lte}` : Prisma.empty}
+  `;
+  const income = Number(rows[0]?.income ?? 0);
+  const expenses = Number(rows[0]?.expenses ?? 0);
   return {
     income,
     expenses,
     balance: income - expenses,
-    transactionCount: transactions.length,
+    transactionCount: rows[0]?.count ?? 0,
   };
 }
 
@@ -1407,16 +1516,7 @@ export async function getTransactionSummary(query: TransactionSummaryQuery) {
 export async function getSpendingByCategory(query: TransactionSummaryQuery) {
   const { householdId, month, startDate, endDate } = query;
 
-  // Build date filter
-  let dateFilter: { gte?: Date; lte?: Date } | undefined;
-  if (month) {
-    const { start, end } = parseMonthFilter(month);
-    dateFilter = { gte: start, lte: end };
-  } else if (startDate || endDate) {
-    dateFilter = {};
-    if (startDate) dateFilter.gte = startDate;
-    if (endDate) dateFilter.lte = endDate;
-  }
+  const dateFilter = periodDateFilter(month, startDate, endDate);
 
   const expenseSystem = getCategoriesByType(CategoryType.EXPENSE);
   const customExpense = await prisma.category.findMany({
@@ -1432,6 +1532,8 @@ export async function getSpendingByCategory(query: TransactionSummaryQuery) {
       householdId,
       ...(dateFilter && { date: dateFilter }),
       categoryName: { in: expenseCategoryNames },
+      // Card purchases are already here; their invoice payment would count them twice (fdbk #170).
+      ...notInvoicePayment,
     },
     _sum: {
       amount: true,
@@ -1473,46 +1575,28 @@ export async function getMonthlyRecap(query: { householdId: string; month?: stri
     targetMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
   }
 
-  const { start, end } = parseMonthFilter(targetMonth);
-  const dateFilter = { gte: start, lte: end };
+  const dateFilter = monthRange(targetMonth);
+  // Previous month for comparison
+  const prevDateFilter = monthRange(previousMonth(targetMonth));
 
-  // Calculate previous month for comparison
-  const [year, monthNum] = targetMonth.split('-').map(Number);
-  const prevMonthStart = new Date(year, monthNum - 2, 1);
-  const prevMonthEnd = new Date(year, monthNum - 1, 0, 23, 59, 59, 999);
-  const prevDateFilter = { gte: prevMonthStart, lte: prevMonthEnd };
-
-  // Get all transactions for the month
+  // Get all transactions for the month (only the columns the recap reads)
   const transactions = await prisma.transaction.findMany({
     where: {
       householdId,
       date: dateFilter,
     },
-    include: {
-      account: {
-        select: { type: true },
-      },
+    select: {
+      type: true,
+      amount: true,
+      description: true,
+      categoryName: true,
+      date: true,
+      attachmentUrl: true,
     },
     orderBy: {
       date: 'desc',
     },
   });
-
-  // Get previous month transactions for comparison
-  const prevTransactions = await prisma.transaction.findMany({
-    where: {
-      householdId,
-      date: prevDateFilter,
-    },
-    include: {
-      account: {
-        select: { type: true },
-      },
-    },
-  });
-
-  const incomeCategories = getCategoriesByType(CategoryType.INCOME);
-  const expenseCategories = getCategoriesByType(CategoryType.EXPENSE);
 
   // Calculate current month stats
   let income = 0;
@@ -1525,7 +1609,8 @@ export async function getMonthlyRecap(query: { householdId: string; month?: stri
       continue;
     }
     
-    if (t.account && t.account.type === AccountType.CREDIT) {
+    // Card purchases count; the invoice payment only moves money to the card (fdbk #170)
+    if (isInvoicePayment(t.attachmentUrl)) {
       continue;
     }
     
@@ -1558,23 +1643,8 @@ export async function getMonthlyRecap(query: { householdId: string; month?: stri
     }
   }
 
-  // Calculate previous month stats for comparison
-  let prevIncome = 0;
-  let prevExpenses = 0;
-  for (const t of prevTransactions) {
-    if (t.type === TransactionType.TRANSFER || t.type === TransactionType.ALLOCATION) {
-      continue;
-    }
-    if (t.account && t.account.type === AccountType.CREDIT) {
-      continue;
-    }
-    const amount = t.amount.toNumber();
-    if (t.type === TransactionType.INCOME) {
-      prevIncome += amount;
-    } else if (t.type === TransactionType.EXPENSE) {
-      prevExpenses += Math.abs(amount);
-    }
-  }
+  // Previous month totals for comparison: same rules, summed in SQL
+  const { income: prevIncome, expenses: prevExpenses } = await sumIncomeAndExpenses(householdId, prevDateFilter);
 
   // Get custom categories for color mapping
   const customExpense = await prisma.category.findMany({
@@ -1675,21 +1745,8 @@ export async function getSpendingHeatmap(householdId: string, month?: string) {
   // Default to current month if not provided
   const targetMonth = month || `${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}`;
   
-  // Parse month (YYYY-MM) to start and end dates
   const [year, monthNum] = targetMonth.split('-').map(Number);
-  const monthStart = new Date(year, monthNum - 1, 1);
-  const monthEnd = new Date(year, monthNum, 0, 23, 59, 59, 999);
-
-  // Get all credit card account IDs to exclude them
-  const creditCardAccounts = await prisma.account.findMany({
-    where: {
-      householdId,
-      type: AccountType.CREDIT,
-      isActive: true,
-    },
-    select: { id: true },
-  });
-  const creditCardIds = creditCardAccounts.map(a => a.id);
+  const { gte: monthStart, lt: nextMonthStart } = monthRange(targetMonth);
 
   // Use raw SQL for efficient aggregation by day
   // This groups expenses by day of month and sums them
@@ -1700,12 +1757,9 @@ export async function getSpendingHeatmap(householdId: string, month?: string) {
     FROM "transactions"
     WHERE "household_id" = ${householdId}::uuid
       AND date >= ${monthStart}
-      AND date <= ${monthEnd}
+      AND date < ${nextMonthStart}
       AND type = 'EXPENSE'
-      AND (
-        "account_id" IS NULL 
-        OR "account_id" NOT IN (SELECT unnest(${creditCardIds}::uuid[]))
-      )
+      AND ${notInvoicePaymentSql()}
     GROUP BY EXTRACT(DAY FROM date)
     ORDER BY day
   `;
@@ -1736,6 +1790,12 @@ export async function getSpendingHeatmap(householdId: string, month?: string) {
   };
 }
 
+/** Today as a calendar day (UTC midnight), the same day openInvoiceStart reads. */
+function todayCalendarDay(): Date {
+  const { year, month, day } = calendarParts(new Date());
+  return calendarDay(year, month, day);
+}
+
 /**
  * Calculate credit card invoice for a specific month
  */
@@ -1758,154 +1818,30 @@ export async function calculateCreditCardInvoice(
     throw new BadRequestError('Account is not a credit card');
   }
 
-  // Parse month (YYYY-MM) to start and end dates
   const [year, monthNum] = month.split('-').map(Number);
-  
-  // Se closingDay estiver definido, usar período de fechamento; senão, usar mês completo
-  let invoiceStart: Date;
-  let invoiceEnd: Date;
-  let previousPeriodStart: Date;
-  
-  if (account.closingDay) {
-    const closingDay = account.closingDay;
-    // Período da fatura: do closingDay do mês anterior até o closingDay do mês atual (exclusive)
-    // Exemplo: se closingDay = 7 e month = 2024-02, a fatura é de 7/jan até 6/fev
-    invoiceStart = new Date(year, monthNum - 2, closingDay); // Mês anterior, dia de fechamento
-    invoiceEnd = new Date(year, monthNum - 1, closingDay - 1, 23, 59, 59, 999); // Mês atual, dia anterior ao fechamento
-    previousPeriodStart = new Date(year, monthNum - 3, closingDay); // Período anterior
-  } else {
-    // Comportamento padrão: mês completo (compatibilidade com contas antigas)
-    invoiceStart = new Date(year, monthNum - 1, 1);
-    invoiceEnd = new Date(year, monthNum, 0, 23, 59, 59, 999);
-    previousPeriodStart = new Date(year, monthNum - 2, 1);
-  }
+  // Com closingDay: do dia de fechamento do mês anterior até a véspera do fechamento deste mês
+  // (fecha dia 7, fatura 2024-02 = 7/jan a 6/fev). Sem closingDay: o mês inteiro.
+  const period = invoicePeriod(month, account.closingDay);
 
-  // Get all transactions of the credit card before the invoice period
-  const previousTransactions = await prisma.transaction.findMany({
-    where: {
-      accountId,
-      householdId,
-      date: { lt: invoiceStart },
-      attachmentUrl: { equals: null }, // Exclude payment transactions
-    },
-  });
-
-  // Calculate previous net expenses (expenses - income) before the month
-  // For credit cards: expenses increase debt, income decreases debt
-  const previousNetExpenses = previousTransactions.reduce((sum: number, t) => {
-    if (!t.categoryName) return sum;
-    // Use transaction type if available, otherwise infer from category
-    const isIncome = t.type === TransactionType.INCOME || 
-      (t.type !== TransactionType.EXPENSE && getCategoriesByType(CategoryType.INCOME).includes(t.categoryName as any));
-    if (isIncome) {
-      return sum - t.amount.toNumber(); // Income decreases debt
-    } else {
-      return sum + t.amount.toNumber(); // Expenses increase debt
-    }
-  }, 0);
-
-  // Get all payment transactions before the invoice period
-  const previousPayments = await prisma.transaction.findMany({
-    where: {
-      householdId,
-      attachmentUrl: { startsWith: `invoice_pay:${accountId}:` },
-      date: { lt: invoiceStart },
-    },
-  });
-
-  const previousPaymentsTotal = previousPayments.reduce(
-    (sum, t) => sum + t.amount.toNumber(),
-    0
-  );
-
-  // Calculate previous balance based on transactions
-  // Previous balance = all net expenses (expenses - income) before this month - all payments before this month
-  let previousBalance = 0;
-  
-  if (previousTransactions.length > 0) {
-    // Calculate based on previous transactions (considering both expenses and income)
-    previousBalance = Math.max(0, previousNetExpenses - previousPaymentsTotal);
-  } else {
-    // No previous transactions - check if account has initial debt
-    // Get current invoice period transactions to see if balance was modified
-    const currentPeriodTransactions = await prisma.transaction.findMany({
-      where: {
-        OR: [
-          { accountId, householdId, date: { gte: invoiceStart, lte: invoiceEnd } },
-          { householdId, attachmentUrl: { startsWith: `invoice_pay:${accountId}:` }, date: { gte: invoiceStart, lte: invoiceEnd } },
-        ],
-      },
-    });
-    
-    if (currentPeriodTransactions.length === 0) {
-      // No transactions at all - use account balance as initial debt
-      previousBalance = Math.max(0, account.balance.toNumber());
-    } else {
-      // Has transactions in current period but none before
-      // Calculate net change in current period
-      let currentPeriodNetChange = 0;
-      for (const t of currentPeriodTransactions) {
-        if (t.attachmentUrl?.startsWith(`invoice_pay:${accountId}:`)) {
-          // Payment decreases debt
-          currentPeriodNetChange -= t.amount.toNumber();
-        } else if (t.accountId === accountId && t.categoryName) {
-          // Use transaction type if available, otherwise infer from category
-          const isIncome = t.type === TransactionType.INCOME || 
-            (t.type !== TransactionType.EXPENSE && getCategoriesByType(CategoryType.INCOME).includes(t.categoryName as any));
-          if (isIncome) {
-            currentPeriodNetChange -= t.amount.toNumber(); // Income decreases debt
-          } else {
-            currentPeriodNetChange += t.amount.toNumber(); // Expense increases debt
-          }
-        }
-      }
-      
-      // Initial balance = current balance - current period net change
-      previousBalance = Math.max(0, account.balance.toNumber() - currentPeriodNetChange);
-    }
-  }
-
-  // Get current invoice period transactions (purchases in the period)
-  const currentPeriodTransactions = await prisma.transaction.findMany({
-    where: {
-      accountId,
-      householdId,
-      date: { gte: invoiceStart, lte: invoiceEnd },
-      attachmentUrl: { equals: null }, // Exclude payment transactions
-    },
-  });
-
-  // Calculate current net expenses (expenses - income) in the period
-  // For credit cards: expenses increase debt, income decreases debt
-  const currentNetExpenses = currentPeriodTransactions.reduce((sum: number, t) => {
-    if (!t.categoryName) return sum;
-    // Use transaction type if available, otherwise infer from category
-    const isIncome = t.type === TransactionType.INCOME || 
-      (t.type !== TransactionType.EXPENSE && getCategoriesByType(CategoryType.INCOME).includes(t.categoryName as any));
-    if (isIncome) {
-      return sum - t.amount.toNumber(); // Income decreases debt
-    } else {
-      return sum + t.amount.toNumber(); // Expenses increase debt
-    }
-  }, 0);
-
-  // Get payment transactions for this invoice period
-  // monthKey format: "YYYY-M" where M is 0-indexed (0-11)
+  // Payments of this invoice carry `invoice_pay:<cardId>:<year>-<zeroBasedMonth>`
   const monthKey = `${year}-${monthNum - 1}`;
   const technicalIdentifier = `invoice_pay:${accountId}:${monthKey}`;
-  
-  const currentPayments = await prisma.transaction.findMany({
-    where: {
-      householdId,
-      attachmentUrl: technicalIdentifier,
-      date: { gte: invoiceStart, lte: invoiceEnd },
-    },
-  });
 
-  const currentPaymentsTotal = currentPayments.reduce(
-    (sum, t) => sum + t.amount.toNumber(),
-    0
-  );
+  const {
+    previousBalance,
+    currentNetExpenses,
+    currentPayments,
+    currentPaymentsTotal,
+  } = await computeInvoiceBreakdown(prisma, {
+    accountId,
+    householdId,
+    cardBalance: account.balance.toNumber(),
+    period,
+    technicalIdentifier,
+    openInvoiceStart: openInvoiceStart(new Date(), account.closingDay),
+    dueDate: invoiceDueDate(month, account.closingDay, account.dueDay),
+    today: todayCalendarDay(),
+  });
 
   // Total invoice = previous balance + current net expenses (expenses - income) - current payments
   const invoiceTotal = previousBalance + currentNetExpenses - currentPaymentsTotal;
@@ -1917,7 +1853,7 @@ export async function calculateCreditCardInvoice(
       {
         accountId,
         householdId,
-        date: { gte: invoiceStart, lte: invoiceEnd },
+        date: period,
       },
       {
         householdId,
@@ -1926,18 +1862,24 @@ export async function calculateCreditCardInvoice(
     ],
   };
 
-  // Build pagination args
+  // Same order as the transaction list. With `date` alone, rows of the same day came back in an
+  // arbitrary order, so the id cursor could repeat or skip them across pages.
+  const invoiceOrder: Prisma.TransactionOrderByWithRelationInput[] = [
+    { date: 'desc' },
+    { createdAt: 'desc' },
+    { id: 'desc' },
+  ];
   const allInvoiceTransactions = pagination?.cursor
     ? await prisma.transaction.findMany({
         where: whereClause,
-        orderBy: { date: 'desc' },
+        orderBy: invoiceOrder,
         take: limit + 1,
         cursor: { id: pagination.cursor },
         skip: 1,
       })
     : await prisma.transaction.findMany({
         where: whereClause,
-        orderBy: { date: 'desc' },
+        orderBy: invoiceOrder,
         take: limit + 1,
       });
 
@@ -1988,12 +1930,10 @@ export async function payCreditCardInvoice(input: PayInvoiceInput) {
   }
   const accountId = input.accountId;
 
-  const { sourceAccountId, amount, month, description } = input;
+  const { sourceAccountId, amount, month, description, clientId } = input;
 
   // Parse month
   const [year, monthNum] = month.split('-').map(Number);
-  const monthStart = new Date(year, monthNum - 1, 1);
-  const monthEnd = new Date(year, monthNum, 0, 23, 59, 59, 999);
   const monthKey = `${year}-${monthNum - 1}`;
   const technicalIdentifier = `invoice_pay:${accountId}:${monthKey}`;
 
@@ -2025,141 +1965,22 @@ export async function payCreditCardInvoice(input: PayInvoiceInput) {
     }
 
     // 3. Calculate invoice (inline calculation to avoid nested transactions)
-    const [invoiceYear, invoiceMonthNum] = month.split('-').map(Number);
-    
-    // Se closingDay estiver definido, usar período de fechamento; senão, usar mês completo
-    let invoiceMonthStart: Date;
-    let invoiceMonthEnd: Date;
-    
-    if (creditCard.closingDay) {
-      const closingDay = creditCard.closingDay;
-      // Período da fatura: do closingDay do mês anterior até o closingDay do mês atual (exclusive)
-      invoiceMonthStart = new Date(invoiceYear, invoiceMonthNum - 2, closingDay);
-      invoiceMonthEnd = new Date(invoiceYear, invoiceMonthNum - 1, closingDay - 1, 23, 59, 59, 999);
-    } else {
-      // Comportamento padrão: mês completo
-      invoiceMonthStart = new Date(invoiceYear, invoiceMonthNum - 1, 1);
-      invoiceMonthEnd = new Date(invoiceYear, invoiceMonthNum, 0, 23, 59, 59, 999);
-    }
-    
-    // Get previous transactions
-    const invoicePreviousTransactions = await tx.transaction.findMany({
-      where: {
-        accountId,
-        householdId: householdId!,
-        date: { lt: invoiceMonthStart },
-        attachmentUrl: { equals: null },
-      },
+    const period = invoicePeriod(month, creditCard.closingDay);
+
+    const {
+      previousBalance: invoicePreviousBalance,
+      currentNetExpenses: invoiceCurrentNetExpenses,
+      currentPaymentsTotal: invoiceCurrentPaymentsTotal,
+    } = await computeInvoiceBreakdown(tx, {
+      accountId,
+      householdId: householdId!,
+      cardBalance: creditCard.balance.toNumber(),
+      period,
+      technicalIdentifier,
+      openInvoiceStart: openInvoiceStart(new Date(), creditCard.closingDay),
+      dueDate: invoiceDueDate(month, creditCard.closingDay, creditCard.dueDay),
+      today: todayCalendarDay(),
     });
-
-    // Calculate previous net expenses (expenses - income) before the invoice period
-    const invoicePreviousNetExpenses = invoicePreviousTransactions.reduce((sum: number, t) => {
-      if (!t.categoryName) return sum;
-      // Use transaction type if available, otherwise infer from category
-      const isIncome = t.type === TransactionType.INCOME || 
-        (t.type !== TransactionType.EXPENSE && getCategoriesByType(CategoryType.INCOME).includes(t.categoryName as any));
-      if (isIncome) {
-        return sum - t.amount.toNumber(); // Income decreases debt
-      } else {
-        return sum + t.amount.toNumber(); // Expenses increase debt
-      }
-    }, 0);
-
-    const invoicePreviousPayments = await tx.transaction.findMany({
-      where: {
-        householdId: householdId!,
-        attachmentUrl: { startsWith: `invoice_pay:${accountId}:` },
-        date: { lt: invoiceMonthStart },
-      },
-    });
-
-    const invoicePreviousPaymentsTotal = invoicePreviousPayments.reduce(
-      (sum, t) => sum + t.amount.toNumber(),
-      0
-    );
-
-    // Calculate previous balance based on transactions
-    // Previous balance = all expenses before this month - all payments before this month
-    let invoicePreviousBalance = 0;
-    
-    if (invoicePreviousTransactions.length > 0) {
-      // Calculate based on previous transactions
-      invoicePreviousBalance = Math.max(0, invoicePreviousNetExpenses - invoicePreviousPaymentsTotal);
-    } else {
-      // No previous transactions - check if account has initial debt
-      // Get current period transactions to see if balance was modified
-      const currentPeriodTransactions = await tx.transaction.findMany({
-        where: {
-          OR: [
-            { accountId, householdId: householdId!, date: { gte: invoiceMonthStart, lte: invoiceMonthEnd } },
-            { householdId: householdId!, attachmentUrl: { startsWith: `invoice_pay:${accountId}:` }, date: { gte: invoiceMonthStart, lte: invoiceMonthEnd } },
-          ],
-        },
-      });
-      
-      if (currentPeriodTransactions.length === 0) {
-        // No transactions at all - use account balance as initial debt
-        invoicePreviousBalance = Math.max(0, creditCard.balance.toNumber());
-      } else {
-        // Has transactions in current period but none before
-        // Calculate net change in current period
-        let currentPeriodNetChange = 0;
-        for (const t of currentPeriodTransactions) {
-          if (t.attachmentUrl?.startsWith(`invoice_pay:${accountId}:`)) {
-            // Payment decreases debt
-            currentPeriodNetChange -= t.amount.toNumber();
-        } else if (t.accountId === accountId && t.categoryName) {
-          // Use transaction type if available, otherwise infer from category
-          const isIncome = t.type === TransactionType.INCOME || 
-            (t.type !== TransactionType.EXPENSE && getCategoriesByType(CategoryType.INCOME).includes(t.categoryName as any));
-          if (isIncome) {
-            currentPeriodNetChange -= t.amount.toNumber(); // Income decreases debt
-          } else {
-            currentPeriodNetChange += t.amount.toNumber(); // Expense increases debt
-          }
-        }
-      }
-        
-        // Initial balance = current balance - current period net change
-        invoicePreviousBalance = Math.max(0, creditCard.balance.toNumber() - currentPeriodNetChange);
-      }
-    }
-
-    // Get current period transactions
-    const invoiceCurrentPeriodTransactions = await tx.transaction.findMany({
-      where: {
-        accountId,
-        householdId: householdId!,
-        date: { gte: invoiceMonthStart, lte: invoiceMonthEnd },
-        attachmentUrl: { equals: null },
-      },
-    });
-
-    // Calculate current net expenses (expenses - income) in the invoice period
-    const invoiceCurrentNetExpenses = invoiceCurrentPeriodTransactions.reduce((sum: number, t) => {
-      if (!t.categoryName) return sum;
-      // Use transaction type if available, otherwise infer from category
-      const isIncome = t.type === TransactionType.INCOME || 
-        (t.type !== TransactionType.EXPENSE && getCategoriesByType(CategoryType.INCOME).includes(t.categoryName as any));
-      if (isIncome) {
-        return sum - t.amount.toNumber(); // Income decreases debt
-      } else {
-        return sum + t.amount.toNumber(); // Expenses increase debt
-      }
-    }, 0);
-
-    // Pagamentos já realizados nesta fatura (parcial ou total) — devem ser descontados do total
-    const invoiceCurrentPayments = await tx.transaction.findMany({
-      where: {
-        householdId: householdId!,
-        attachmentUrl: technicalIdentifier,
-        date: { gte: invoiceMonthStart, lte: invoiceMonthEnd },
-      },
-    });
-    const invoiceCurrentPaymentsTotal = invoiceCurrentPayments.reduce(
-      (sum, t) => sum + t.amount.toNumber(),
-      0
-    );
 
     // Total restante = saldo anterior + despesas líquidas do período (expenses - income) - pagamentos já feitos neste período
     const invoiceRemaining = Math.max(
@@ -2181,8 +2002,12 @@ export async function payCreditCardInvoice(input: PayInvoiceInput) {
     }
 
     // 5. Create payment transaction in source account (EXPENSE: saída da conta para pagar a fatura)
+    // It carries its own id in settledByPaymentId: undo then restores only the purchases tagged in step 8
+    const paymentId = randomUUID();
     const paymentTransaction = await tx.transaction.create({
       data: {
+        id: paymentId,
+        settledByPaymentId: paymentId,
         householdId: householdId!,
         type: TransactionType.EXPENSE,
         accountId: sourceAccountId,
@@ -2192,6 +2017,7 @@ export async function payCreditCardInvoice(input: PayInvoiceInput) {
         date: new Date(),
         paid: true,
         attachmentUrl: technicalIdentifier,
+        ...(clientId && { clientId }),
       },
     });
 
@@ -2210,19 +2036,21 @@ export async function payCreditCardInvoice(input: PayInvoiceInput) {
       technicalIdentifier,
       paymentTransactionId: paymentTransaction.id,
       paymentDate: paymentTransaction.date.toISOString(),
-      invoicePeriodStart: invoiceMonthStart.toISOString(),
-      invoicePeriodEnd: invoiceMonthEnd.toISOString(),
+      invoicePeriodStart: period.gte.toISOString(),
+      invoicePeriodEndExclusive: period.lt.toISOString(),
       amountToPay,
       invoiceRemainingBeforePayment: invoiceRemaining,
     }));
+
+    const paymentChanges = invoicePaymentChanges(amountToPay);
 
     // 6. Update source account balance (decrease available balance)
     await tx.account.update({
       where: { id: sourceAccountId },
       data: {
-        balance: { decrement: amountToPay }, // Legacy field
-        totalBalance: { decrement: amountToPay },
-        availableBalance: { decrement: amountToPay },
+        balance: { increment: paymentChanges.sourceAccount }, // Legacy field
+        totalBalance: { increment: paymentChanges.sourceAccount },
+        availableBalance: { increment: paymentChanges.sourceAccount },
       },
     });
 
@@ -2233,9 +2061,9 @@ export async function payCreditCardInvoice(input: PayInvoiceInput) {
     await tx.account.update({
       where: { id: accountId },
       data: {
-        balance: { decrement: amountToPay }, // Legacy field
-        totalBalance: { decrement: amountToPay },
-        availableBalance: { decrement: amountToPay },
+        balance: { increment: paymentChanges.creditCard }, // Legacy field
+        totalBalance: { increment: paymentChanges.creditCard },
+        availableBalance: { increment: paymentChanges.creditCard },
       },
     });
     
@@ -2248,12 +2076,13 @@ export async function payCreditCardInvoice(input: PayInvoiceInput) {
       where: {
         accountId,
         householdId: householdId!,
-        date: { gte: invoiceMonthStart, lte: invoiceMonthEnd },
+        date: period,
         paid: false,
         attachmentUrl: { equals: null }, // Only purchases, not payments
       },
       data: {
         paid: true,
+        settledByPaymentId: paymentId,
       },
     });
 
@@ -2282,7 +2111,8 @@ export async function payCreditCardInvoice(input: PayInvoiceInput) {
  */
 export async function undoCreditCardPayment(
   input: UndoPaymentParams,
-  householdId: string
+  householdId: string,
+  actingUserId?: string
 ) {
   return await prisma.$transaction(async (tx: Prisma.TransactionClient) => {
     // 1. Find the payment transaction
@@ -2315,6 +2145,9 @@ export async function undoCreditCardPayment(
       throw new BadRequestError('Account is not a credit card');
     }
 
+    // The refund lands on the payment's source account, which must still be reachable
+    await assertAccountsInScope(tx, householdId, [paymentTransaction.accountId], actingUserId);
+
     // 3. Extract month from attachmentUrl
     // Format: invoice_pay:accountId:YYYY-M (where M is 0-indexed, 0-11)
     const monthMatch = paymentTransaction.attachmentUrl.match(/invoice_pay:[^:]+:(\d{4}-\d+)/);
@@ -2324,36 +2157,20 @@ export async function undoCreditCardPayment(
 
     const monthKey = monthMatch[1];
     const [year, monthIndex] = monthKey.split('-').map(Number);
-    // monthIndex is 0-indexed (0-11), convert to 1-indexed for Date constructor
-    const monthNum = monthIndex + 1;
-    
-    // Se closingDay estiver definido, usar período de fechamento; senão, usar mês completo
-    let monthStart: Date;
-    let monthEnd: Date;
-    
-    if (creditCard.closingDay) {
-      const closingDay = creditCard.closingDay;
-      monthStart = new Date(year, monthIndex - 1, closingDay); // Mês anterior, dia de fechamento
-      monthEnd = new Date(year, monthIndex, closingDay - 1, 23, 59, 59, 999); // Mês atual, dia anterior ao fechamento
-    } else {
-      // Comportamento padrão: mês completo
-      monthStart = new Date(year, monthIndex, 1);
-      monthEnd = new Date(year, monthNum, 0, 23, 59, 59, 999);
-    }
+    // monthIndex is 0-indexed (0-11)
+    const period = invoicePeriod(`${year}-${String(monthIndex + 1).padStart(2, '0')}`, creditCard.closingDay);
 
     // 4. Return amount to credit card balance (increase debt)
     const paymentAmount = paymentTransaction.amount.toNumber();
+    const undoChanges = undoInvoicePaymentChanges(paymentAmount);
     await tx.account.update({
       where: { id: input.accountId },
       data: {
-        balance: { increment: paymentAmount }, // Legacy field
-        totalBalance: { increment: paymentAmount },
-        availableBalance: { increment: paymentAmount },
+        balance: { increment: undoChanges.creditCard }, // Legacy field
+        totalBalance: { increment: undoChanges.creditCard },
+        availableBalance: { increment: undoChanges.creditCard },
       },
     });
-    
-    // Recalculate credit card limit after undoing payment
-    await recalculateCreditCardLimit(tx, input.accountId);
 
     // 5. Return amount to source account balance (increase)
     if (!paymentTransaction.accountId) {
@@ -2362,29 +2179,33 @@ export async function undoCreditCardPayment(
     await tx.account.update({
       where: { id: paymentTransaction.accountId },
       data: {
-        balance: { increment: paymentAmount }, // Legacy field
-        totalBalance: { increment: paymentAmount },
-        availableBalance: { increment: paymentAmount },
+        balance: { increment: undoChanges.sourceAccount }, // Legacy field
+        totalBalance: { increment: undoChanges.sourceAccount },
+        availableBalance: { increment: undoChanges.sourceAccount },
       },
     });
 
-    // 6. Mark transactions as unpaid (only those that were paid when this payment was made)
-    // Only transactions up to the payment date
+    // 6. Mark as unpaid only the purchases this payment flipped to paid. Purchases created as
+    // paid are already in the card balance and must stay paid. Payments made before purchases
+    // were tagged fall back to every paid purchase from the period start to the payment date.
     await tx.transaction.updateMany({
       where: {
         accountId: input.accountId,
         householdId,
-        date: {
-          gte: monthStart,
-          lte: paymentTransaction.date,
-        },
+        ...(paymentTracksSettledPurchases(paymentTransaction)
+          ? { settledByPaymentId: paymentTransaction.id }
+          : { date: { gte: period.gte, lte: paymentTransaction.date } }),
         paid: true,
         attachmentUrl: { equals: null }, // Only purchases, not payments
       },
       data: {
         paid: false,
+        settledByPaymentId: null,
       },
     });
+
+    // Recalculate the limit only now: the purchases flipped back to unpaid above consume it too
+    await recalculateCreditCardLimit(tx, input.accountId);
 
     // 7. Delete the payment transaction
     await tx.transaction.delete({
@@ -2419,8 +2240,9 @@ export async function createTransfer(input: {
   description?: string;
   date: Date;
   notes?: string;
+  clientId?: string;
 }) {
-  const { householdId, fromAccountId, toAccountId, amount, description, date, notes } = input;
+  const { householdId, fromAccountId, toAccountId, amount, description, date, notes, clientId } = input;
 
   if (fromAccountId === toAccountId) {
     throw new BadRequestError('Cannot transfer to the same account');
@@ -2475,6 +2297,7 @@ export async function createTransfer(input: {
         date,
         notes: notes || `Transfer from ${fromAccount.name} to ${toAccount.name}`,
         paid: true, // Transfers are always considered "paid"
+        ...(clientId && { clientId }),
       },
       include: {
         fromAccount: {
@@ -2508,8 +2331,9 @@ export async function createAllocation(input: {
   description?: string;
   date: Date;
   notes?: string;
+  clientId?: string;
 }) {
-  const { householdId, accountId, creditCardId, amount, description, date, notes } = input;
+  const { householdId, accountId, creditCardId, amount, description, date, notes, clientId } = input;
 
   if (accountId === creditCardId) {
     throw new BadRequestError('Cannot allocate from account to itself');
@@ -2561,6 +2385,7 @@ export async function createAllocation(input: {
         date,
         notes: notes || `Allocation from ${account.name} to ${creditCard.name} limit`,
         paid: true, // Allocations are always considered "paid"
+        ...(clientId && { clientId }),
       },
       include: {
         account: {
@@ -2594,8 +2419,9 @@ export async function createDeallocation(input: {
   description?: string;
   date: Date;
   notes?: string;
+  clientId?: string;
 }) {
-  const { householdId, accountId, creditCardId, amount, description, date, notes } = input;
+  const { householdId, accountId, creditCardId, amount, description, date, notes, clientId } = input;
 
   // Verify accounts belong to household
   const [account, creditCard] = await Promise.all([
@@ -2639,6 +2465,7 @@ export async function createDeallocation(input: {
         date,
         notes: notes || `Deallocation from ${creditCard.name} limit back to ${account.name}`,
         paid: true, // Deallocations are always considered "paid"
+        ...(clientId && { clientId }),
       },
       include: {
         account: {

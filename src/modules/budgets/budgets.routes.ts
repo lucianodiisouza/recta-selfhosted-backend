@@ -13,6 +13,24 @@ import {
   budgetSummaryQuerySchema,
 } from './budgets.schema.js';
 import * as budgetsService from './budgets.service.js';
+import { ConflictError } from '../../shared/errors/index.js';
+import { isUniqueViolation } from '../transactions/idempotency.js';
+
+/**
+ * Runs a budget write, turning a unique-key clash (household, category, month, type) into a 409.
+ * The service pre-checks duplicates on create, but a racing request or a PATCH that moves a budget
+ * onto an existing one still reaches the database constraint (Prisma P2002).
+ */
+async function withBudgetConflict<T>(write: () => Promise<T>): Promise<T> {
+  try {
+    return await write();
+  } catch (err) {
+    if (isUniqueViolation(err)) {
+      throw new ConflictError('A budget already exists for this category, month and type');
+    }
+    throw err;
+  }
+}
 
 export async function budgetRoutes(app: FastifyInstance) {
   // All routes require authentication
@@ -81,7 +99,7 @@ export async function budgetRoutes(app: FastifyInstance) {
           type: 'object',
           properties: {
             success: { type: 'boolean' },
-            data: { type: 'object' },
+            data: { type: 'object', additionalProperties: true },
           },
         },
       },
@@ -124,7 +142,7 @@ export async function budgetRoutes(app: FastifyInstance) {
           type: 'object',
           properties: {
             success: { type: 'boolean' },
-            data: { type: 'object' },
+            data: { type: 'object', additionalProperties: true },
           },
         },
       },
@@ -138,10 +156,12 @@ export async function budgetRoutes(app: FastifyInstance) {
     // Verify user has access to the household
     await requireEditor(request, householdId);
 
-    const budget = await budgetsService.createBudget({
-      ...input,
-      householdId,
-    });
+    const budget = await withBudgetConflict(() =>
+      budgetsService.createBudget({
+        ...input,
+        householdId,
+      })
+    );
 
     return reply.status(201).send({
       success: true,
@@ -229,7 +249,7 @@ export async function budgetRoutes(app: FastifyInstance) {
       const existingBudget = await budgetsService.getBudget(budgetId);
       await requireEditor(request, existingBudget.householdId);
 
-      const budget = await budgetsService.updateBudget(budgetId, input);
+      const budget = await withBudgetConflict(() => budgetsService.updateBudget(budgetId, input));
 
       return reply.send({
         success: true,

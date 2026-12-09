@@ -1,11 +1,12 @@
 import { z } from 'zod';
+import { money } from '../../shared/utils/money.js';
 
 /**
  * Create transaction split input
  */
 export const createTransactionSplitSchema = z.object({
   userId: z.string().uuid(),
-  amount: z.coerce.number().positive('Amount must be positive'),
+  amount: money().positive('Amount must be positive'),
 });
 
 export type CreateTransactionSplitInput = z.infer<typeof createTransactionSplitSchema>;

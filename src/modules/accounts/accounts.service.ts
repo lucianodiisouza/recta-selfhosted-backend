@@ -2,7 +2,17 @@ import { Prisma } from '../../generated/prisma/client.js';
 import { prisma } from '../../shared/db/prisma.js';
 import { NotFoundError, BadRequestError } from '../../shared/errors/index.js';
 import { CategoryName, AccountType } from '../../shared/enums/index.js';
-import { applyTransfer } from '../../shared/services/balance.service.js';
+import {
+  applyTransfer,
+  creditCardUnpaidByType,
+  recalculateCreditCardLimit,
+} from '../../shared/services/balance.service.js';
+import {
+  creditCardAvailableLimit,
+  creditCardDebt,
+  effectiveCardLimit,
+  limitAdjustmentForAvailable,
+} from '../../shared/services/balance-math.js';
 import type {
   CreateAccountInput,
   UpdateAccountInput,
@@ -70,7 +80,19 @@ export async function createAccount(input: CreateAccountInput) {
       currency: input.currency,
       ...(accountColor && { color: accountColor }),
       ...(input.icon && { icon: input.icon }),
+      ...(input.excludeFromTotal !== undefined && { excludeFromTotal: input.excludeFromTotal }),
       ...(input.creditLimit && { creditLimit: new Prisma.Decimal(input.creditLimit) }),
+      // A new card has no transactions yet: available = limit - initial debt
+      ...(isCreditCard && {
+        availableLimit: new Prisma.Decimal(
+          creditCardAvailableLimit({
+            balance: input.balance,
+            totalLimit: null,
+            creditLimit: input.creditLimit,
+            unpaid: [],
+          })
+        ),
+      }),
       ...(input.dueDay && { dueDay: input.dueDay }),
       ...(input.closingDay && { closingDay: input.closingDay }),
       // Default to 10 days when creating a credit card without an explicit offset
@@ -91,6 +113,7 @@ export async function createAccount(input: CreateAccountInput) {
     availableBalance: account.availableBalance.toNumber(),
     allocatedBalance: account.allocatedBalance.toNumber(),
     creditLimit: account.creditLimit ? account.creditLimit.toNumber() : null,
+    limitAdjustment: account.limitAdjustment.toNumber(),
   };
 }
 
@@ -100,13 +123,6 @@ export async function createAccount(input: CreateAccountInput) {
 export async function getAccount(accountId: string) {
   const account = await prisma.account.findUnique({
     where: { id: accountId },
-    include: {
-      _count: {
-        select: {
-          transactions: true,
-        },
-      },
-    },
   });
 
   if (!account) {
@@ -118,6 +134,7 @@ export async function getAccount(accountId: string) {
     ...account,
     balance: account.balance.toNumber(),
     creditLimit: account.creditLimit ? account.creditLimit.toNumber() : null,
+    limitAdjustment: account.limitAdjustment.toNumber(),
   };
 }
 
@@ -141,6 +158,7 @@ export async function getAccountWithHousehold(accountId: string, householdId: st
     ...account,
     balance: account.balance.toNumber(),
     creditLimit: account.creditLimit ? account.creditLimit.toNumber() : null,
+    limitAdjustment: account.limitAdjustment.toNumber(),
   };
 }
 
@@ -156,13 +174,6 @@ export async function listAccounts(query: ListAccountsQuery, userId?: string) {
     where: {
       householdId,
       ...(includeInactive ? {} : { isActive: true }),
-    },
-    include: {
-      _count: {
-        select: {
-          transactions: true,
-        },
-      },
     },
     orderBy: [{ isActive: 'desc' }, { name: 'asc' }],
   });
@@ -182,19 +193,6 @@ export async function listAccounts(query: ListAccountsQuery, userId?: string) {
     const isSharedHousehold = personalHousehold && personalHousehold.id !== householdId;
 
     if (isSharedHousehold && personalHousehold) {
-      // Get current user's membership to check their shared accounts
-      const currentUserMembership = await prisma.householdMember.findFirst({
-        where: {
-          householdId,
-          userId,
-        },
-        select: { 
-          userId: true, 
-          allowPersonalAccountAccess: true,
-          sharedAccountIds: true,
-        },
-      });
-
       // Get all household members (including current user)
       const allHouseholdMembers = await prisma.householdMember.findMany({
         where: {
@@ -247,13 +245,6 @@ export async function listAccounts(query: ListAccountsQuery, userId?: string) {
 
         const accounts = await prisma.account.findMany({
           where: whereClause,
-          include: {
-            _count: {
-              select: {
-                transactions: true,
-              },
-            },
-          },
           orderBy: [{ isActive: 'desc' }, { name: 'asc' }],
         });
 
@@ -282,7 +273,8 @@ export async function listAccounts(query: ListAccountsQuery, userId?: string) {
   // Calculate totals by currency (only from household accounts, not shared)
   const totals = householdAccounts.reduce(
     (acc: Record<string, Prisma.Decimal>, account) => {
-      if (!account.isActive) return acc;
+      // Inactive accounts and the ones the user left out of the total (fdbk #207) don't count.
+      if (!account.isActive || account.excludeFromTotal) return acc;
       const currency = account.currency;
       if (!acc[currency]) {
         acc[currency] = new Prisma.Decimal(0);
@@ -299,6 +291,7 @@ export async function listAccounts(query: ListAccountsQuery, userId?: string) {
       ...account,
       balance: account.balance.toNumber(),
       creditLimit: account.creditLimit ? account.creditLimit.toNumber() : null,
+      limitAdjustment: account.limitAdjustment.toNumber(),
       isPersonal: (account as any).isPersonal || false,
       accountOwnerId: (account as any).accountOwnerId || null,
     })),
@@ -326,11 +319,6 @@ export async function listAvailableAccounts(householdId: string, userId: string,
     include: {
       household: {
         select: { id: true, name: true },
-      },
-      _count: {
-        select: {
-          transactions: true,
-        },
       },
     },
     orderBy: [{ isActive: 'desc' }, { name: 'asc' }],
@@ -406,11 +394,6 @@ export async function listAvailableAccounts(householdId: string, userId: string,
           household: {
             select: { id: true, name: true },
           },
-          _count: {
-            select: {
-              transactions: true,
-            },
-          },
         },
         orderBy: [{ isActive: 'desc' }, { name: 'asc' }],
       });
@@ -422,6 +405,7 @@ export async function listAvailableAccounts(householdId: string, userId: string,
           accountOwnerId: member.userId,
           balance: acc.balance.toNumber(),
           creditLimit: acc.creditLimit ? acc.creditLimit.toNumber() : null,
+          limitAdjustment: acc.limitAdjustment.toNumber(),
         };
         // Type assertion needed because we're converting Prisma.Decimal to number
         sharedPersonalAccounts.push(mappedAccount as unknown as typeof householdAccounts[0] & { accountOwnerId: string });
@@ -437,6 +421,7 @@ export async function listAvailableAccounts(householdId: string, userId: string,
       accountOwnerId: undefined as string | undefined,
       balance: acc.balance.toNumber(),
       creditLimit: acc.creditLimit ? acc.creditLimit.toNumber() : null,
+      limitAdjustment: acc.limitAdjustment.toNumber(),
     })),
     ...sharedPersonalAccounts.map(acc => {
       // Balance and creditLimit are already converted to number in the loop above
@@ -466,6 +451,14 @@ export async function updateAccount(accountId: string, householdId: string, inpu
 
   if (!currentAccount) {
     throw new NotFoundError('Account');
+  }
+
+  // A card keeps a closing day (fdbk #221): it can't be cleared, and an account turned into a card
+  // needs one. Older cards without it can still be edited, and get one as soon as it is sent.
+  const becomesCard = input.type === 'CREDIT' && currentAccount.type !== 'CREDIT';
+  const staysCard = (input.type ?? currentAccount.type) === 'CREDIT';
+  if ((staysCard && input.closingDay === null) || (becomesCard && !input.closingDay)) {
+    throw new BadRequestError('closingDay is required for a credit card');
   }
 
   // Se for cartão de crédito e linkedAccountId for atualizado, buscar cor da conta vinculada
@@ -508,6 +501,7 @@ export async function updateAccount(accountId: string, householdId: string, inpu
     ...(input.type !== undefined && { type: input.type }),
     ...(input.balance !== undefined && { balance: new Prisma.Decimal(input.balance) }), // Permitir atualização direta (usado para pagamento de fatura)
     ...(input.isActive !== undefined && { isActive: input.isActive }),
+    ...(input.excludeFromTotal !== undefined && { excludeFromTotal: input.excludeFromTotal }),
     ...(accountColor !== undefined && { color: accountColor }),
     ...(input.icon !== undefined && { icon: input.icon }),
     ...(input.creditLimit !== undefined && {
@@ -529,46 +523,78 @@ export async function updateAccount(accountId: string, householdId: string, inpu
     updateData.totalLimit = null;
   }
 
-  const account = await prisma.account.update({
-    where: { id: accountId },
-    data: updateData,
-  });
+  // limitAdjustment only means something on a credit card: a card turned into another type drops it.
+  if (input.type && input.type !== 'CREDIT') {
+    updateData.limitAdjustment = new Prisma.Decimal(0);
+  }
 
-  // REGRA: totalLimit = creditLimit + currently allocated balance (only if credit card).
-  // Recalculate after every edit so the value never drifts from the invariant.
-  if (account.type === AccountType.CREDIT) {
-    const allocatedFromBankAccounts = await prisma.account.aggregate({
+  const resultingType = input.type ?? currentAccount.type;
+  if (input.availableLimit !== undefined && resultingType !== AccountType.CREDIT) {
+    throw new BadRequestError('availableLimit is only allowed for credit card accounts');
+  }
+
+  const account = await prisma.$transaction(async (tx: Prisma.TransactionClient) => {
+    const updated = await tx.account.update({
+      where: { id: accountId },
+      data: updateData,
+    });
+
+    if (updated.type !== AccountType.CREDIT) {
+      return updated;
+    }
+
+    // REGRA: totalLimit = creditLimit + currently allocated balance (only if credit card).
+    // Recalculate after every edit so the value never drifts from the invariant.
+    const allocatedFromBankAccounts = await tx.account.aggregate({
       where: {
-        householdId: account.householdId,
+        householdId: updated.householdId,
         type: { not: AccountType.CREDIT },
         isActive: true,
       },
       _sum: { allocatedBalance: true },
     });
     const allocatedTotal = allocatedFromBankAccounts._sum.allocatedBalance?.toNumber() ?? 0;
-    const creditLimitValue = account.creditLimit?.toNumber() ?? 0;
+    const creditLimitValue = updated.creditLimit?.toNumber() ?? 0;
     const correctTotalLimit = creditLimitValue + allocatedTotal;
     if (
-      account.totalLimit === null ||
-      Math.abs(account.totalLimit.toNumber() - correctTotalLimit) > 0.001
+      updated.totalLimit === null ||
+      Math.abs(updated.totalLimit.toNumber() - correctTotalLimit) > 0.001
     ) {
-      const updated = await prisma.account.update({
+      await tx.account.update({
         where: { id: accountId },
         data: { totalLimit: new Prisma.Decimal(correctTotalLimit) },
       });
-      return {
-        ...updated,
-        balance: updated.balance.toNumber(),
-        creditLimit: updated.creditLimit ? updated.creditLimit.toNumber() : null,
-      };
     }
-  }
+
+    // "Available limit today" (fdbk #108): applied after the new limit. Stored as an adjustment of
+    // the used limit, so later purchases and payments keep moving the available limit as usual.
+    if (input.availableLimit !== undefined) {
+      const limit = effectiveCardLimit(correctTotalLimit, creditLimitValue);
+      if (input.availableLimit > limit + 0.001) {
+        throw new BadRequestError('availableLimit cannot be greater than the card limit');
+      }
+      const debt = creditCardDebt(
+        updated.balance.toNumber(),
+        await creditCardUnpaidByType(tx, accountId, updated.householdId)
+      );
+      const limitAdjustment = limitAdjustmentForAvailable({ limit, debt, availableLimit: input.availableLimit });
+      await tx.account.update({
+        where: { id: accountId },
+        data: { limitAdjustment: new Prisma.Decimal(limitAdjustment) },
+      });
+    }
+
+    // A new limit (or adjustment) moves the available limit: keep the stored value in sync.
+    await recalculateCreditCardLimit(tx, accountId);
+    return tx.account.findUniqueOrThrow({ where: { id: accountId } });
+  });
 
   // Convert Prisma.Decimal to number for JSON serialization
   return {
     ...account,
     balance: account.balance.toNumber(),
     creditLimit: account.creditLimit ? account.creditLimit.toNumber() : null,
+    limitAdjustment: account.limitAdjustment.toNumber(),
   };
 }
 
@@ -786,7 +812,7 @@ export async function adjustBalance(
         categoryName,
         amount: difference.toNumber(),
         description: input.reason || 'Balance adjustment',
-        date: new Date(),
+        date: input.date ?? new Date(),
         notes: `Previous balance: ${account.balance}, New balance: ${input.newBalance}`,
         paid: true, // Ajustes são sempre considerados pagos
       },
@@ -823,7 +849,8 @@ export async function getAccountsSummary(householdId: string) {
     summary.byType[account.type].count++;
     summary.byType[account.type].total += account.balance.toNumber();
 
-    // By currency
+    // By currency (the total balance): skips accounts left out of it (fdbk #207)
+    if (account.excludeFromTotal) continue;
     if (!summary.byCurrency[account.currency]) {
       summary.byCurrency[account.currency] = 0;
     }

@@ -35,14 +35,12 @@ export const dashboardPreferencesSchema = z.object({
  */
 export const updateUserPreferencesSchema = z.object({
   displayName: z.string().min(1).max(100).optional(),
-  isPremium: z.boolean().optional(),
   onboardingCompleted: z.boolean().optional(),
   onboardingRestartedAt: z.coerce.date().optional().nullable(),
   theme: z.enum(['light', 'dark']).optional(),
   baseCurrency: z.string().length(3).optional(),
   locale: z.string().max(10).optional(),
   country: z.string().length(2).optional(),
-  referralCode: z.string().max(20).optional(),
   dashboardPreferences: dashboardPreferencesSchema.optional(),
   lastRecurringProcessedMonth: z.string().regex(/^\d{4}-\d{2}$/).optional().nullable(),
   lastRecurringProcessedAt: z.coerce.date().optional().nullable(),

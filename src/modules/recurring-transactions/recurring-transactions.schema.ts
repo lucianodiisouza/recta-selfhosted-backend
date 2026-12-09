@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { money } from '../../shared/utils/money.js';
 import { RecurrenceFrequency } from '../../shared/enums/index.js';
 import { localDateSchema } from '../../shared/utils/dateSchema.js';
 import { categoryNameSchema } from '../categories/categories.schema.js';
@@ -15,7 +16,7 @@ export const createRecurringTransactionSchema = z.object({
   householdId: z.string().uuid().optional(), // Optional - will create personal household if not provided
   accountId: z.string().uuid(),
   categoryName: categoryNameSchema,
-  amount: z.coerce.number().refine((val) => val !== 0, 'Amount cannot be zero'),
+  amount: money().refine((val) => val !== 0, 'Amount cannot be zero'),
   description: z.string().max(255).optional(),
   frequency: recurrenceFrequencyEnum,
   startDate: localDateSchema,
@@ -34,7 +35,7 @@ export type CreateRecurringTransactionInput = z.infer<
 export const updateRecurringTransactionSchema = z.object({
   accountId: z.string().uuid().optional(),
   categoryName: categoryNameSchema.optional(),
-  amount: z.coerce.number().refine((val) => val !== 0, 'Amount cannot be zero').optional(),
+  amount: money().refine((val) => val !== 0, 'Amount cannot be zero').optional(),
   description: z.string().max(255).optional(),
   frequency: recurrenceFrequencyEnum.optional(),
   startDate: localDateSchema.optional(),
@@ -85,3 +86,20 @@ export type ExecuteRecurringTransactionInput = z.infer<
   typeof executeRecurringTransactionSchema
 >;
 
+
+/**
+ * Projected occurrences query (fdbk #116): [from, to], both inclusive, at most 400 days apart.
+ */
+export const recurringProjectionsQuerySchema = z
+  .object({
+    householdId: z.string().uuid().optional(),
+    from: localDateSchema,
+    to: localDateSchema,
+  })
+  .refine((q) => q.to >= q.from, { message: 'to must be on or after from', path: ['to'] })
+  .refine((q) => (q.to.getTime() - q.from.getTime()) / 86_400_000 <= 400, {
+    message: 'Range cannot exceed 400 days',
+    path: ['to'],
+  });
+
+export type RecurringProjectionsQuery = z.infer<typeof recurringProjectionsQuerySchema>;

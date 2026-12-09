@@ -1,13 +1,19 @@
 import { prisma } from '../../shared/db/prisma.js';
-import { parseMonthFilter } from '../../shared/utils/pagination.js';
-import { AccountType, TransactionType, CategoryType, GENERAL_BUDGET_CATEGORY, getCategoriesByType, getCategoryColor, CATEGORY_NAME_DISPLAY } from '../../shared/enums/index.js';
-import { isCustomCategoryName, toCustomCategoryName } from '../../shared/utils/categoryHelpers.js';
+import { monthRange, previousMonth } from '../../shared/utils/calendar-range.js';
+import { TransactionType, CategoryType, GENERAL_BUDGET_CATEGORY, getCategoriesByType } from '../../shared/enums/index.js';
+import {
+  bucketMonthlyTotals,
+  monthWindowDateRange,
+  type MonthlyTotals,
+  type MonthlyTypeSumRow,
+} from './monthly-aggregates.js';
 import type {
   DashboardOverviewQuery,
   DashboardOverviewResponse,
   DashboardSummary,
   DashboardTrend,
   DashboardForecast,
+  ForecastMonthItem,
   CategoryBreakdown,
   MonthlyComparisonItem,
   BalanceEvolutionItem,
@@ -15,32 +21,39 @@ import type {
   BudgetVsRealized,
   DashboardHeatmapDay,
 } from './dashboard.schema.js';
+import { isInvoicePayment, notInvoicePaymentSql } from '../transactions/invoice-payment.js';
+
+/**
+ * Columns the month summaries actually read (summary, category breakdown, fixed vs
+ * variable, budget vs realized): not the full row with notes, attachments, etc.
+ */
+const summaryTransactionSelect = {
+  type: true,
+  amount: true,
+  accountId: true,
+  categoryName: true,
+  recurringTransactionId: true,
+  attachmentUrl: true,
+} as const;
+
+/**
+ * Whether a row counts as income or expense in the dashboard. Card purchases count on their own
+ * date and category, like any expense; the invoice payment only moves money to the card and would
+ * count them twice (fdbk #170). Transfers and allocations never count.
+ */
+function isReportable(t: { type: string; attachmentUrl: string | null }): boolean {
+  if (t.type === TransactionType.TRANSFER || t.type === TransactionType.ALLOCATION) return false;
+  return !isInvoicePayment(t.attachmentUrl);
+}
 
 /**
  * Get complete dashboard overview with all aggregated data
  */
 export async function getDashboardOverview(query: DashboardOverviewQuery): Promise<DashboardOverviewResponse> {
   const { householdId, month } = query;
-  const { start: monthStart, end: monthEnd } = parseMonthFilter(month);
-
-  // Calculate previous month for trends
-  const [year, monthNum] = month.split('-').map(Number);
-  const prevMonth = monthNum === 1 
-    ? `${year - 1}-12` 
-    : `${year}-${String(monthNum - 1).padStart(2, '0')}`;
-  const { start: prevMonthStart, end: prevMonthEnd } = parseMonthFilter(prevMonth);
-
-  // Get credit card IDs to exclude. This set is only ever used to EXCLUDE credit
-  // card transactions from bank income/expense figures, so it must include inactive
-  // cards too: otherwise a deactivated card's transactions would be dropped by
-  // calculateSummary (which also checks account.type === CREDIT) but still counted by
-  // getMonthlyAggregates/heatmap (which only filter by accountId), making the widgets
-  // disagree with each other.
-  const creditCardAccounts = await prisma.account.findMany({
-    where: { householdId, type: AccountType.CREDIT },
-    select: { id: true },
-  });
-  const creditCardIds = new Set(creditCardAccounts.map(a => a.id));
+  const monthDates = monthRange(month);
+  // Previous month for trends
+  const prevMonthDates = monthRange(previousMonth(month));
 
   // Fetch all data in parallel
   const [
@@ -48,48 +61,42 @@ export async function getDashboardOverview(query: DashboardOverviewQuery): Promi
     previousMonthTransactions,
     budgets,
     recurringTransactionsRaw,
-    last6MonthsData,
     last12MonthsData,
+    heatmap,
   ] = await Promise.all([
     // Current month transactions
     prisma.transaction.findMany({
       where: {
         householdId,
-        date: { gte: monthStart, lte: monthEnd },
+        date: monthDates,
       },
-      include: {
-        account: { select: { type: true } },
-      },
+      select: summaryTransactionSelect,
     }),
     // Previous month transactions
     prisma.transaction.findMany({
       where: {
         householdId,
-        date: { gte: prevMonthStart, lte: prevMonthEnd },
+        date: prevMonthDates,
       },
-      include: {
-        account: { select: { type: true } },
-      },
+      select: summaryTransactionSelect,
     }),
     // Budgets for current month
     prisma.budget.findMany({
       where: {
         householdId,
-        month: { gte: monthStart, lte: monthEnd },
+        month: monthDates,
       },
     }),
     // Recurring transactions (active)
     prisma.recurringTransaction.findMany({
       where: { householdId, isActive: true },
-      include: {
-        account: { select: { type: true } },
-      },
     }),
-    // Last 6 months aggregated data for comparison
-    getMonthlyAggregates(householdId, 6, month, creditCardIds),
-    // Last 12 months aggregated data for balance evolution
-    getMonthlyAggregates(householdId, 12, month, creditCardIds),
+    // Last 12 months aggregated (balance evolution); the last 6 feed the monthly comparison
+    getMonthlyAggregates(householdId, 12, month),
+    // Heatmap (daily spending)
+    getHeatmapData(householdId, month),
   ]);
+  const last6MonthsData = last12MonthsData.slice(-6);
 
   // Infer transaction type from category for recurring transactions
   const incomeCategories = getCategoriesByType(CategoryType.INCOME);
@@ -101,17 +108,17 @@ export async function getDashboardOverview(query: DashboardOverviewQuery): Promi
   }));
 
   // Calculate summary
-  const summary = calculateSummary(currentMonthTransactions, creditCardIds);
-  const previousSummary = calculateSummary(previousMonthTransactions, creditCardIds);
+  const summary = calculateSummary(currentMonthTransactions);
+  const previousSummary = calculateSummary(previousMonthTransactions);
 
   // Calculate trend
   const trend = calculateTrend(summary, previousSummary);
 
   // Calculate forecast (based on last month + recurring)
-  const forecast = calculateForecast(previousSummary, recurringTransactions, creditCardIds);
+  const forecast = calculateForecast(previousSummary, recurringTransactions, month, summary.balance);
 
   // Calculate category breakdown
-  const categoryBreakdown = calculateCategoryBreakdown(currentMonthTransactions, creditCardIds);
+  const categoryBreakdown = calculateCategoryBreakdown(currentMonthTransactions);
 
   // Monthly comparison (last 6 months)
   const monthlyComparison = formatMonthlyComparison(last6MonthsData);
@@ -122,20 +129,15 @@ export async function getDashboardOverview(query: DashboardOverviewQuery): Promi
   // Fixed vs Variable
   const fixedVsVariable = calculateFixedVsVariable(
     currentMonthTransactions,
-    recurringTransactions,
-    creditCardIds
+    recurringTransactions
   );
 
   // Budget vs Realized
   const budgetVsRealized = calculateBudgetVsRealized(
     budgets,
     currentMonthTransactions,
-    summary,
-    creditCardIds
+    summary
   );
-
-  // Heatmap (daily spending)
-  const heatmap = await getHeatmapData(householdId, month, creditCardIds);
 
   return {
     summary,
@@ -157,27 +159,14 @@ function calculateSummary(
   transactions: Array<{
     type: string;
     amount: { toNumber: () => number } | number;
-    accountId: string | null;
-    account: { type: string } | null;
-  }>,
-  creditCardIds: Set<string>
+    attachmentUrl: string | null;
+  }>
 ): DashboardSummary {
   let totalIncome = 0;
   let totalExpense = 0;
 
   for (const t of transactions) {
-    // Exclude transfers and allocations
-    if (t.type === TransactionType.TRANSFER || t.type === TransactionType.ALLOCATION) {
-      continue;
-    }
-
-    // Exclude credit card transactions
-    if (t.accountId && creditCardIds.has(t.accountId)) {
-      continue;
-    }
-    if (t.account && t.account.type === AccountType.CREDIT) {
-      continue;
-    }
+    if (!isReportable(t)) continue;
 
     const amount = typeof t.amount === 'number' ? t.amount : t.amount.toNumber();
 
@@ -223,28 +212,24 @@ function calculateTrend(current: DashboardSummary, previous: DashboardSummary): 
 }
 
 /**
- * Calculate forecast for next month
+ * Calculate forecast for next month, plus a 6-month-forward projection.
  */
 function calculateForecast(
   previousSummary: DashboardSummary,
   recurringTransactions: Array<{
     type: string;
     amount: { toNumber: () => number } | number;
-    accountId: string | null;
-    account: { type: string } | null;
     frequency?: string;
   }>,
-  creditCardIds: Set<string>
+  currentMonth: string,
+  currentBalance: number
 ): DashboardForecast {
   // Base prediction on previous month
   let predictedIncome = previousSummary.totalIncome;
   let predictedExpense = previousSummary.totalExpense;
 
-  // Add recurring transactions (filtering out credit cards)
+  // Add recurring transactions (card ones too: their charges are expenses like any other)
   for (const rt of recurringTransactions) {
-    if (rt.accountId && creditCardIds.has(rt.accountId)) continue;
-    if (rt.account && rt.account.type === AccountType.CREDIT) continue;
-
     const amount = typeof rt.amount === 'number' ? rt.amount : rt.amount.toNumber();
     // For periodic transactions (e.g. BIWEEKLY salary), the per-occurrence amount
     // needs to be multiplied by the number of occurrences that fall in a month
@@ -258,11 +243,63 @@ function calculateForecast(
     }
   }
 
+  const predictedBalance = predictedIncome - predictedExpense;
+
+  // 6-month-forward projection: reuse the same monthly income/expense estimate
+  // computed above (previous month's actuals + active recurring transactions)
+  // and project it forward linearly for months +1 through +6. This is a simple,
+  // explainable model — no seasonality or growth assumptions — that accumulates
+  // the predicted balance starting from the current running balance.
+  const next6Months = buildNext6MonthsForecast(
+    currentMonth,
+    predictedIncome,
+    predictedExpense,
+    currentBalance
+  );
+
   return {
     predictedIncome,
     predictedExpense,
-    predictedBalance: predictedIncome - predictedExpense,
+    predictedBalance,
+    next6Months,
   };
+}
+
+/**
+ * Project the monthly income/expense estimate forward for the next 6 months
+ * (current month +1 through +6), accumulating the predicted balance starting
+ * from the current running balance.
+ */
+function buildNext6MonthsForecast(
+  currentMonth: string,
+  monthlyIncome: number,
+  monthlyExpense: number,
+  currentBalance: number
+): ForecastMonthItem[] {
+  const [year, monthNum] = currentMonth.split('-').map(Number);
+  const items: ForecastMonthItem[] = [];
+  let runningBalance = currentBalance;
+
+  for (let k = 1; k <= 6; k++) {
+    let targetYear = year;
+    let targetMonth = monthNum + k;
+
+    while (targetMonth > 12) {
+      targetMonth -= 12;
+      targetYear += 1;
+    }
+
+    runningBalance += monthlyIncome - monthlyExpense;
+
+    items.push({
+      month: `${targetYear}-${String(targetMonth).padStart(2, '0')}`,
+      predictedIncome: monthlyIncome,
+      predictedExpense: monthlyExpense,
+      predictedBalance: runningBalance,
+    });
+  }
+
+  return items;
 }
 
 /**
@@ -303,21 +340,16 @@ function calculateCategoryBreakdown(
     type: string;
     amount: { toNumber: () => number } | number;
     categoryName: string | null;
-    accountId: string | null;
-    account: { type: string } | null;
-  }>,
-  creditCardIds: Set<string>
+    attachmentUrl: string | null;
+  }>
 ): CategoryBreakdown[] {
   const categoryMap = new Map<string, { income: number; expense: number }>();
 
   for (const t of transactions) {
-    if (!t.categoryName) continue;
-    if (t.type === TransactionType.TRANSFER || t.type === TransactionType.ALLOCATION) continue;
-    if (t.accountId && creditCardIds.has(t.accountId)) continue;
-    if (t.account && t.account.type === AccountType.CREDIT) continue;
+    if (!t.categoryName || !isReportable(t)) continue;
 
     const amount = typeof t.amount === 'number' ? t.amount : t.amount.toNumber();
-    
+
     if (!categoryMap.has(t.categoryName)) {
       categoryMap.set(t.categoryName, { income: 0, expense: 0 });
     }
@@ -342,66 +374,36 @@ function calculateCategoryBreakdown(
 }
 
 /**
- * Get monthly aggregated data for the last N months
+ * Monthly income/expense for the last N months (current month included), oldest first.
+ *
+ * One grouped query over the whole window instead of a findMany per month. Same filters
+ * as the per-month loads: income/expense only (transfers and allocations excluded), all
+ * paid states, card purchases included and invoice payments excluded (fdbk #170).
  */
 async function getMonthlyAggregates(
   householdId: string,
   months: number,
-  currentMonth: string,
-  creditCardIds: Set<string>
-): Promise<Array<{ month: string; income: number; expense: number }>> {
-  const [year, monthNum] = currentMonth.split('-').map(Number);
-  const results: Array<{ month: string; income: number; expense: number }> = [];
+  currentMonth: string
+): Promise<MonthlyTotals[]> {
+  const { start, endExclusive } = monthWindowDateRange(currentMonth, months);
 
-  // Start from (months-1) months ago to include current month
-  for (let i = months - 1; i >= 0; i--) {
-    let targetYear = year;
-    let targetMonth = monthNum - i;
+  // "date"::timestamp keeps the DATE a plain calendar date (no session time zone involved).
+  const rows = await prisma.$queryRaw<MonthlyTypeSumRow[]>`
+    SELECT
+      to_char("date"::timestamp, 'YYYY-MM') AS month,
+      type::text AS type,
+      SUM(amount)::text AS "total",
+      SUM(ABS(amount))::text AS "absTotal"
+    FROM "transactions"
+    WHERE "household_id" = ${householdId}::uuid
+      AND "date" >= ${start}::date
+      AND "date" < ${endExclusive}::date
+      AND type IN ('INCOME', 'EXPENSE')
+      AND ${notInvoicePaymentSql()}
+    GROUP BY 1, 2
+  `;
 
-    while (targetMonth <= 0) {
-      targetMonth += 12;
-      targetYear -= 1;
-    }
-
-    const monthStr = `${targetYear}-${String(targetMonth).padStart(2, '0')}`;
-    const { start, end } = parseMonthFilter(monthStr);
-
-    const transactions = await prisma.transaction.findMany({
-      where: {
-        householdId,
-        date: { gte: start, lte: end },
-        NOT: {
-          accountId: { in: Array.from(creditCardIds) },
-        },
-      },
-      select: {
-        type: true,
-        amount: true,
-      },
-    });
-
-    let income = 0;
-    let expense = 0;
-
-    for (const t of transactions) {
-      if (t.type === TransactionType.TRANSFER || t.type === TransactionType.ALLOCATION) continue;
-      
-      const amount = t.amount.toNumber();
-      if (t.type === TransactionType.INCOME) {
-        income += amount;
-      } else if (t.type === TransactionType.EXPENSE) {
-        expense += Math.abs(amount);
-      }
-    }
-
-    results.push({
-      month: monthStr,
-      income,
-      expense,
-    });
-  }
-
-  return results;
+  return bucketMonthlyTotals(rows, currentMonth, months);
 }
 
 /**
@@ -449,12 +451,10 @@ function calculateFixedVsVariable(
   transactions: Array<{
     type: string;
     amount: { toNumber: () => number } | number;
-    accountId: string | null;
-    account: { type: string } | null;
+    attachmentUrl: string | null;
     recurringTransactionId: string | null;
   }>,
-  recurringTransactions: Array<{ id: string }>,
-  creditCardIds: Set<string>
+  recurringTransactions: Array<{ id: string }>
 ): FixedVsVariable {
   const recurringIds = new Set(recurringTransactions.map(rt => rt.id));
   
@@ -462,9 +462,7 @@ function calculateFixedVsVariable(
   let variable = 0;
 
   for (const t of transactions) {
-    if (t.type !== TransactionType.EXPENSE) continue;
-    if (t.accountId && creditCardIds.has(t.accountId)) continue;
-    if (t.account && t.account.type === AccountType.CREDIT) continue;
+    if (t.type !== TransactionType.EXPENSE || !isReportable(t)) continue;
 
     const amount = Math.abs(typeof t.amount === 'number' ? t.amount : t.amount.toNumber());
 
@@ -498,21 +496,16 @@ function calculateBudgetVsRealized(
     type: string;
     amount: { toNumber: () => number } | number;
     categoryName: string | null;
-    accountId: string | null;
-    account: { type: string } | null;
+    attachmentUrl: string | null;
   }>,
-  summary: DashboardSummary,
-  creditCardIds: Set<string>
+  summary: DashboardSummary
 ): BudgetVsRealized[] {
   // Calculate spending by category
   const categorySpending = new Map<string, number>();
   const categoryIncome = new Map<string, number>();
 
   for (const t of transactions) {
-    if (!t.categoryName) continue;
-    if (t.type === TransactionType.TRANSFER || t.type === TransactionType.ALLOCATION) continue;
-    if (t.accountId && creditCardIds.has(t.accountId)) continue;
-    if (t.account && t.account.type === AccountType.CREDIT) continue;
+    if (!t.categoryName || !isReportable(t)) continue;
 
     const amount = Math.abs(typeof t.amount === 'number' ? t.amount : t.amount.toNumber());
 
@@ -566,15 +559,11 @@ function calculateBudgetVsRealized(
  */
 async function getHeatmapData(
   householdId: string,
-  month: string,
-  creditCardIds: Set<string>
+  month: string
 ): Promise<{ month: string; data: DashboardHeatmapDay[]; total: number; daysInMonth: number }> {
   const [year, monthNum] = month.split('-').map(Number);
-  const monthStart = new Date(year, monthNum - 1, 1);
-  const monthEnd = new Date(year, monthNum, 0, 23, 59, 59, 999);
+  const { gte: monthStart, lt: nextMonthStart } = monthRange(month);
   const daysInMonth = new Date(year, monthNum, 0).getDate();
-
-  const creditCardIdsArray = Array.from(creditCardIds);
 
   // Use raw SQL for efficient aggregation
   const dailySpending = await prisma.$queryRaw<Array<{ day: number; amount: string }>>`
@@ -584,12 +573,9 @@ async function getHeatmapData(
     FROM "transactions"
     WHERE "household_id" = ${householdId}::uuid
       AND date >= ${monthStart}
-      AND date <= ${monthEnd}
+      AND date < ${nextMonthStart}
       AND type = 'EXPENSE'
-      AND (
-        "account_id" IS NULL 
-        OR "account_id" NOT IN (SELECT unnest(${creditCardIdsArray}::uuid[]))
-      )
+      AND ${notInvoicePaymentSql()}
     GROUP BY EXTRACT(DAY FROM date)
     ORDER BY day
   `;

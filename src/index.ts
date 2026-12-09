@@ -7,8 +7,15 @@ process.env.TZ = 'America/Sao_Paulo';
 // Se RAILWAY_CRON_SERVICE=true, executa o cron job e termina
 // Caso contrário, inicia o servidor HTTP normalmente
 const isCronService = process.env.RAILWAY_CRON_SERVICE === 'true';
+// PROXY_TARGET: forward every request to another deploy instead of serving the API (see proxy.ts)
+const proxyTarget = process.env.PROXY_TARGET;
 
-if (isCronService) {
+if (proxyTarget) {
+  import('./proxy.js').then(({ startProxy }) => startProxy(proxyTarget)).catch((error) => {
+    console.error('❌ Fatal error starting proxy:', error);
+    process.exit(1);
+  });
+} else if (isCronService) {
   // Executar cron job e terminar
   import('./jobs/processRecurrences.js').then(({ runCronJob }) => {
     runCronJob();

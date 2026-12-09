@@ -2,4 +2,11 @@ node_modules
 dist
 src/generated
 
+# secrets / local artifacts (never commit)
 .env
+.env.*
+!.env.example
+firebase-service-account.json
+*service-account*.json
+server.log
+*.log

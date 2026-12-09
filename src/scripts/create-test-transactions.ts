@@ -7,9 +7,8 @@
  */
 
 import 'dotenv/config';
-import { Prisma } from '../generated/prisma/client.js';
 import { prisma } from '../shared/db/prisma.js';
-import { CategoryName, TransactionType, CategoryType } from '../shared/enums/index.js';
+import { CategoryName, TransactionType } from '../shared/enums/index.js';
 import { createTransaction } from '../modules/transactions/transactions.service.js';
 import type { CreateTransactionInput } from '../modules/transactions/transactions.schema.js';
 

@@ -11,8 +11,10 @@ import {
   executeRecurringTransactionSchema,
   recurringTransactionIdParamSchema,
   listRecurringTransactionsQuerySchema,
+  recurringProjectionsQuerySchema,
 } from './recurring-transactions.schema.js';
 import * as recurringTransactionsService from './recurring-transactions.service.js';
+import { getRecurringProjections } from './recurring-projections.js';
 
 export async function recurringTransactionRoutes(app: FastifyInstance) {
   // All routes require authentication
@@ -115,6 +117,56 @@ export async function recurringTransactionRoutes(app: FastifyInstance) {
   });
 
   /**
+   * GET /recurring-transactions/projections?from=YYYY-MM-DD&to=YYYY-MM-DD
+   * Upcoming occurrences of active recurrences, computed like the daily job would create them.
+   * Read-only: nothing is created and no balance changes (fdbk #116).
+   */
+  app.get('/projections', {
+    schema: {
+      description: 'Projected occurrences of active recurring transactions in a date range (read-only)',
+      tags: ['Recurring Transactions'],
+      security: [{ bearerAuth: [] }],
+      querystring: {
+        type: 'object',
+        required: ['from', 'to'],
+        properties: {
+          householdId: { type: 'string', format: 'uuid' },
+          from: { type: 'string' },
+          to: { type: 'string' },
+        },
+      },
+      response: {
+        200: {
+          type: 'object',
+          properties: {
+            success: { type: 'boolean' },
+            data: {
+              type: 'array',
+              items: { type: 'object', additionalProperties: true },
+            },
+          },
+        },
+      },
+    },
+  }, async (request, reply) => {
+    const query = recurringProjectionsQuerySchema.parse(request.query);
+    const householdId = query.householdId || await ensurePersonalHousehold(request);
+
+    await requireHouseholdMember(request, householdId);
+
+    const projections = await getRecurringProjections({
+      householdId,
+      from: query.from,
+      to: query.to,
+    });
+
+    return reply.send({
+      success: true,
+      data: projections,
+    });
+  });
+
+  /**
    * POST /recurring-transactions
    * Create a new recurring transaction (EDITOR+)
    * If householdId is not provided, creates a personal household automatically
@@ -136,7 +188,7 @@ export async function recurringTransactionRoutes(app: FastifyInstance) {
           type: 'object',
           properties: {
             success: { type: 'boolean' },
-            data: { type: 'object' },
+            data: { type: 'object', additionalProperties: true },
           },
         },
       },
@@ -184,7 +236,7 @@ export async function recurringTransactionRoutes(app: FastifyInstance) {
             type: 'object',
             properties: {
               success: { type: 'boolean' },
-              data: { type: 'object' },
+              data: { type: 'object', additionalProperties: true },
             },
           },
         },
@@ -230,7 +282,7 @@ export async function recurringTransactionRoutes(app: FastifyInstance) {
             type: 'object',
             properties: {
               success: { type: 'boolean' },
-              data: { type: 'object' },
+              data: { type: 'object', additionalProperties: true },
             },
           },
         },
@@ -283,7 +335,7 @@ export async function recurringTransactionRoutes(app: FastifyInstance) {
             type: 'object',
             properties: {
               success: { type: 'boolean' },
-              data: { type: 'object' },
+              data: { type: 'object', additionalProperties: true },
             },
           },
         },
@@ -334,7 +386,7 @@ export async function recurringTransactionRoutes(app: FastifyInstance) {
             type: 'object',
             properties: {
               success: { type: 'boolean' },
-              data: { type: 'object' },
+              data: { type: 'object', additionalProperties: true },
             },
           },
         },

@@ -2,6 +2,10 @@ import { Prisma } from '../../generated/prisma/client.js';
 import { prisma } from '../../shared/db/prisma.js';
 import { NotFoundError } from '../../shared/errors/index.js';
 import type { UpdateUserPreferencesInput } from './users.schema.js';
+import { referralCodeFor } from './referral-code.js';
+import { ownerSuccessor } from './household-succession.js';
+import { forgetUserRef } from '../../shared/services/user-ref-cache.js';
+import { invalidateMcpGrantCache } from '../../shared/auth/mcp-token.js';
 
 /**
  * Get user by Firebase UID
@@ -83,7 +87,6 @@ export async function updateUserPreferences(
   // Prepare update data
   const updateData: any = {
     ...(input.displayName !== undefined && { displayName: input.displayName }),
-    ...(input.isPremium !== undefined && { isPremium: input.isPremium }),
     ...(input.onboardingCompleted !== undefined && {
       onboardingCompleted: input.onboardingCompleted,
     }),
@@ -94,7 +97,6 @@ export async function updateUserPreferences(
     ...(input.baseCurrency !== undefined && { baseCurrency: input.baseCurrency }),
     ...(input.locale !== undefined && { locale: input.locale }),
     ...(input.country !== undefined && { country: input.country }),
-    ...(input.referralCode !== undefined && { referralCode: input.referralCode }),
     ...(input.dashboardPreferences !== undefined && {
       dashboardPreferences: input.dashboardPreferences as any,
     }),
@@ -154,8 +156,7 @@ export async function getOrCreateReferralCode(userId: string): Promise<string> {
   }
 
   // Generate referral code from Firebase UID
-  const cleanId = user.firebaseUid.replace(/-/g, '');
-  const referralCode = cleanId.slice(0, 8).toUpperCase();
+  const referralCode = referralCodeFor(user.firebaseUid);
 
   // Save and return
   await prisma.user.update({
@@ -195,6 +196,9 @@ export async function resetUserData(userId: string): Promise<void> {
     throw new NotFoundError('User');
   }
 
+  // MCP connections go with the user (cascade); their cached tokens must not outlive it.
+  const mcpGrants = await prisma.oAuthGrant.findMany({ where: { userId }, select: { id: true } });
+
   // Delete in transaction to ensure atomicity
   await prisma.$transaction(async (tx) => {
     // Process each household the user is a member of
@@ -209,8 +213,16 @@ export async function resetUserData(userId: string): Promise<void> {
           where: { id: household.id },
         });
       } else {
-        // If there are other members, just remove this user's membership
+        // If there are other members, remove this user's membership. An owner leaving hands the
+        // household to the longest-standing member so it is never left without an owner.
         // This must be done before resetting preferences to maintain referential integrity
+        const successor = ownerSuccessor(membership, household.members);
+        if (successor) {
+          await tx.householdMember.update({
+            where: { id: successor.id },
+            data: { role: 'OWNER' },
+          });
+        }
         await tx.householdMember.delete({
           where: { id: membership.id },
         });
@@ -263,6 +275,9 @@ export async function deleteUser(userId: string): Promise<void> {
     throw new NotFoundError('User');
   }
 
+  // MCP connections go with the user (cascade); their cached tokens must not outlive it.
+  const mcpGrants = await prisma.oAuthGrant.findMany({ where: { userId }, select: { id: true } });
+
   // Delete in transaction to ensure atomicity
   await prisma.$transaction(async (tx) => {
     // Process each household the user is a member of
@@ -277,8 +292,16 @@ export async function deleteUser(userId: string): Promise<void> {
           where: { id: household.id },
         });
       } else {
-        // If there are other members, just remove this user's membership
+        // If there are other members, remove this user's membership. An owner leaving hands the
+        // household to the longest-standing member so it is never left without an owner.
         // This must be done before deleting the user to maintain referential integrity
+        const successor = ownerSuccessor(membership, household.members);
+        if (successor) {
+          await tx.householdMember.update({
+            where: { id: successor.id },
+            data: { role: 'OWNER' },
+          });
+        }
         await tx.householdMember.delete({
           where: { id: membership.id },
         });
@@ -292,6 +315,10 @@ export async function deleteUser(userId: string): Promise<void> {
       where: { id: userId },
     });
   });
+
+  // The auth uid must not resolve to the deleted row anymore (a new sign-in recreates it).
+  forgetUserRef(userId);
+  for (const g of mcpGrants) invalidateMcpGrantCache(g.id);
 }
 
 

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { money } from '../../shared/utils/money.js';
 import { paginationSchema, monthFilterSchema } from '../../shared/utils/pagination.js';
 import { CategoryName, TransactionType } from '../../shared/enums/index.js';
 import { localDateSchema } from '../../shared/utils/dateSchema.js';
@@ -9,7 +10,7 @@ import { categoryNameSchema } from '../categories/categories.schema.js';
  */
 export const transactionSplitInputSchema = z.object({
   userId: z.string().uuid(),
-  amount: z.coerce.number().positive('Split amount must be positive'),
+  amount: money().positive('Split amount must be positive'),
   accountId: z.string().uuid().optional(), // Account to pay from (optional, will be auto-selected if not provided)
 });
 
@@ -29,7 +30,7 @@ export const createTransactionSchema = z.object({
   type: z.nativeEnum(TransactionType).optional(), // Optional - will be inferred from category if not provided
   accountId: uuidOrEmpty, // Optional for TRANSFER/ALLOCATION, required for INCOME/EXPENSE
   categoryName: categoryNameSchema.optional(), // Optional for TRANSFER/ALLOCATION, required for INCOME/EXPENSE. Enum or "CUSTOM:uuid"
-  amount: z.coerce.number().refine((val) => val !== 0, 'Amount cannot be zero'),
+  amount: money().refine((val) => val !== 0, 'Amount cannot be zero'),
   description: z.string().max(255).optional(),
   date: localDateSchema,
   notes: z.string().max(1000).optional(),
@@ -43,10 +44,11 @@ export const createTransactionSchema = z.object({
   installmentId: z.string().optional(),
   installmentNumber: z.number().int().positive().optional(),
   totalInstallments: z.number().int().positive().optional(),
-  attachmentUrl: z.string().max(500).optional(), // Pode ser URL ou identificador técnico (ex: invoice_pay:xxx:xxx)
+  attachmentUrl: z.string().max(500).optional(), // URL do anexo; o marcador invoice_pay: é do servidor e é ignorado aqui (ver clientAttachmentUrl)
   // Split expense fields (only for EXPENSE transactions in shared households)
   isSplit: z.boolean().optional().default(false),
   splits: z.array(transactionSplitInputSchema).optional(), // Array of splits when isSplit is true
+  clientId: z.string().uuid().optional(), // Idempotency key: a retry with the same clientId returns the existing transaction
 }).refine((data) => {
   // If type is TRANSFER, fromAccountId and toAccountId are required
   if (data.type === TransactionType.TRANSFER) {
@@ -109,7 +111,7 @@ export const updateTransactionSchema = z.object({
   accountId: z.string().uuid().optional(),
   categoryName: categoryNameSchema.optional(),
   type: z.nativeEnum(TransactionType).optional(), // Allow changing transaction type (INCOME/EXPENSE)
-  amount: z.coerce.number().refine((val) => val !== 0, 'Amount cannot be zero').optional(),
+  amount: money().refine((val) => val !== 0, 'Amount cannot be zero').optional(),
   description: z.string().max(255).optional(),
   date: z.coerce.date().optional(),
   notes: z.string().max(1000).nullable().optional(),
@@ -118,7 +120,7 @@ export const updateTransactionSchema = z.object({
   installmentId: z.string().nullable().optional(),
   installmentNumber: z.number().int().positive().nullable().optional(),
   totalInstallments: z.number().int().positive().nullable().optional(),
-  attachmentUrl: z.string().max(500).nullable().optional(), // Pode ser URL ou identificador técnico (ex: invoice_pay:xxx:xxx)
+  attachmentUrl: z.string().max(500).nullable().optional(), // URL do anexo; o marcador invoice_pay: é do servidor e é ignorado aqui (ver clientAttachmentUrl)
 });
 
 export type UpdateTransactionInput = z.infer<typeof updateTransactionSchema>;
@@ -132,6 +134,34 @@ export const transactionIdParamSchema = z.object({
 
 export type TransactionIdParam = z.infer<typeof transactionIdParamSchema>;
 
+/** Most categories a list filter accepts in `categoryNames`. */
+export const MAX_CATEGORY_NAMES_FILTER = 20;
+
+/**
+ * `categoryNames` list filter: a comma-separated string (`FOOD,HOUSING,CUSTOM:<uuid>`), also
+ * accepted as a repeated query param. Items are trimmed, empty ones dropped and duplicates
+ * removed; each must be a valid category name. An empty list means no filter (undefined).
+ */
+export const categoryNamesFilterSchema = z
+  .preprocess((value) => {
+    if (value === undefined || value === null) return undefined;
+    const parts = (Array.isArray(value) ? value : [value])
+      .flatMap((v) => (typeof v === 'string' ? v.split(',') : [v]))
+      .map((v) => (typeof v === 'string' ? v.trim() : v))
+      .filter((v) => v !== '');
+    const unique = [...new Set(parts)];
+    return unique.length > 0 ? unique : undefined;
+  }, z.array(categoryNameSchema).max(MAX_CATEGORY_NAMES_FILTER, `At most ${MAX_CATEGORY_NAMES_FILTER} categories`).optional());
+
+/**
+ * Categories a list filter selects: the union of the legacy single `categoryName` and the
+ * `categoryNames` list, or undefined when neither is given (no category filter).
+ */
+export function selectedCategoryNames(query: { categoryName?: string; categoryNames?: string[] }): string[] | undefined {
+  const names = [...new Set([...(query.categoryName ? [query.categoryName] : []), ...(query.categoryNames ?? [])])];
+  return names.length > 0 ? names : undefined;
+}
+
 /**
  * List transactions query
  */
@@ -140,7 +170,8 @@ export const listTransactionsQuerySchema = paginationSchema
   .extend({
     householdId: z.string().uuid().optional(), // Optional - will use personal household if not provided
     accountId: z.string().uuid().optional(),
-    categoryName: categoryNameSchema.optional(),
+    categoryName: categoryNameSchema.optional(), // Single category (older clients); unioned with categoryNames
+    categoryNames: categoryNamesFilterSchema, // Comma-separated, matches any of them (fdbk #123)
     type: z.nativeEnum(TransactionType).optional(), // Now supports TRANSFER and ALLOCATION
     startDate: localDateSchema.optional(),
     endDate: localDateSchema.optional(),
@@ -169,7 +200,7 @@ export const batchCreateTransactionsSchema = z.object({
     z.object({
       accountId: z.string().uuid(),
       categoryName: categoryNameSchema,
-      amount: z.coerce.number().refine((val) => val !== 0, 'Amount cannot be zero'),
+      amount: money().refine((val) => val !== 0, 'Amount cannot be zero'),
       description: z.string().max(255).optional(),
       date: localDateSchema,
       notes: z.string().max(1000).optional(),
@@ -178,8 +209,15 @@ export const batchCreateTransactionsSchema = z.object({
       installmentId: z.string().optional(),
       installmentNumber: z.number().int().positive().optional(),
       totalInstallments: z.number().int().positive().optional(),
+      clientId: z.string().uuid().optional(), // Idempotency key per row: rows already created are skipped on retry
     })
   ).min(1).max(100),
+}).refine((data) => {
+  const clientIds = data.transactions.flatMap((t) => (t.clientId ? [t.clientId] : []));
+  return new Set(clientIds).size === clientIds.length;
+}, {
+  message: 'clientId must be unique within the batch',
+  path: ['transactions'],
 });
 
 export type BatchCreateTransactionsInput = z.infer<typeof batchCreateTransactionsSchema>;
@@ -195,15 +233,27 @@ export const batchDeleteTransactionsSchema = z.object({
 export type BatchDeleteTransactionsInput = z.infer<typeof batchDeleteTransactionsSchema>;
 
 /**
+ * Delete an installment purchase in one request (fdbk #234): every installment that shares the
+ * anchor transaction's installmentId ("all"), or the anchor and the ones after it ("subsequent").
+ */
+export const deleteInstallmentsQuerySchema = z.object({
+  scope: z.enum(['all', 'subsequent']).default('all'),
+});
+
+export type DeleteInstallmentsQuery = z.infer<typeof deleteInstallmentsQuerySchema>;
+export type InstallmentDeleteScope = DeleteInstallmentsQuery['scope'];
+
+/**
  * Pay credit card invoice request
  */
 export const payInvoiceSchema = z.object({
   accountId: z.string().uuid().optional(), // Credit card account ID (from params)
   householdId: z.string().uuid().optional(), // Optional - will use personal household if not provided
   sourceAccountId: z.string().uuid(), // Conta bancária que vai pagar
-  amount: z.coerce.number().positive().optional(), // Valor a pagar (opcional, se não fornecido usa o total da fatura)
+  amount: money().positive().optional(), // Valor a pagar (opcional, se não fornecido usa o total da fatura)
   month: z.string().regex(/^\d{4}-\d{2}$/, 'Month must be in format YYYY-MM'), // "YYYY-MM"
   description: z.string().max(255).optional(),
+  clientId: z.string().uuid().optional(), // Idempotency key: a retry returns the existing payment
 });
 
 export type PayInvoiceInput = z.infer<typeof payInvoiceSchema>;
@@ -235,10 +285,11 @@ export const createTransferSchema = z.object({
   householdId: z.string().uuid().optional(), // Optional - will use personal household if not provided
   fromAccountId: z.string().uuid(),
   toAccountId: z.string().uuid(),
-  amount: z.coerce.number().positive('Amount must be positive'),
+  amount: money().positive('Amount must be positive'),
   description: z.string().max(255).optional(),
   date: localDateSchema,
   notes: z.string().max(1000).optional(),
+  clientId: z.string().uuid().optional(), // Idempotency key (see createTransactionSchema)
 });
 
 export type CreateTransferInput = z.infer<typeof createTransferSchema>;
@@ -250,10 +301,11 @@ export const createAllocationSchema = z.object({
   householdId: z.string().uuid().optional(), // Optional - will use personal household if not provided
   accountId: z.string().uuid(), // Source account (bank account)
   creditCardId: z.string().uuid(), // Credit card to allocate to
-  amount: z.coerce.number().positive('Amount must be positive'),
+  amount: money().positive('Amount must be positive'),
   description: z.string().max(255).optional(),
   date: localDateSchema,
   notes: z.string().max(1000).optional(),
+  clientId: z.string().uuid().optional(), // Idempotency key (see createTransactionSchema)
 });
 
 export type CreateAllocationInput = z.infer<typeof createAllocationSchema>;
@@ -265,10 +317,11 @@ export const createDeallocationSchema = z.object({
   householdId: z.string().uuid().optional(), // Optional - will use personal household if not provided
   accountId: z.string().uuid(), // Source account (bank account)
   creditCardId: z.string().uuid(), // Credit card to deallocate from
-  amount: z.coerce.number().positive('Amount must be positive'),
+  amount: money().positive('Amount must be positive'),
   description: z.string().max(255).optional(),
   date: localDateSchema,
   notes: z.string().max(1000).optional(),
+  clientId: z.string().uuid().optional(), // Idempotency key (see createTransactionSchema)
 });
 
 export type CreateDeallocationInput = z.infer<typeof createDeallocationSchema>;

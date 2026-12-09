@@ -1,5 +1,6 @@
 import admin from 'firebase-admin';
 import { env } from './env.js';
+import { normalizePrivateKey } from './private-key.js';
 
 let firebaseApp: admin.app.App | null = null;
 
@@ -24,8 +25,7 @@ export function initializeFirebase(): admin.app.App {
         credential: admin.credential.cert({
           projectId: env.FIREBASE_PROJECT_ID!,
           clientEmail: env.FIREBASE_CLIENT_EMAIL!,
-          // Private key comes with escaped newlines, need to unescape
-          privateKey: env.FIREBASE_PRIVATE_KEY!.replace(/\\n/g, '\n'),
+          privateKey: normalizePrivateKey(env.FIREBASE_PRIVATE_KEY!),
         }),
       });
     }

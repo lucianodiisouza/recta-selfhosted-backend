@@ -15,11 +15,15 @@ datasource db {
 // ============================================================================
 
 model User {
-  id          String   @id @default(uuid()) @db.Uuid
-  firebaseUid String   @unique @map("firebase_uid")
-  email       String   @unique
-  createdAt   DateTime @default(now()) @map("created_at")
-  updatedAt   DateTime @updatedAt @map("updated_at")
+  id           String   @id @default(uuid()) @db.Uuid
+  // Auth subject id. Firebase mode: the Firebase UID. Local mode (self-host, ADR-0004):
+  // a synthetic "local:<uuid>" id. Kept unique/not-null for both.
+  firebaseUid  String   @unique @map("firebase_uid")
+  email        String   @unique
+  // Password hash (scrypt), only set for local-mode users. Null in Firebase mode.
+  passwordHash String?  @map("password_hash")
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
 
   // User preferences
   displayName                 String?   @map("display_name")
@@ -36,14 +40,24 @@ model User {
   lastRecurringProcessedAt    DateTime? @map("last_recurring_processed_at")
   preferencesUpdatedAt        DateTime? @map("preferences_updated_at")
 
+  // Last-seen client telemetry (X-Client-Platform / X-App-Version / X-App-Build headers).
+  // Written fire-and-forget from the auth path, throttled to value changes or once per hour.
+  lastClientPlatform String?   @map("last_client_platform") @db.VarChar(16) // 'ios' | 'android' | 'web' | 'mcp'
+  lastAppVersion     String?   @map("last_app_version") @db.VarChar(32)
+  lastAppBuild       String?   @map("last_app_build") @db.VarChar(16)
+  lastSeenAt         DateTime? @map("last_seen_at") @db.Timestamptz(3)
+
   // Relations
-  householdMembers         HouseholdMember[]
-  householdInvitesSent     HouseholdInvite[] @relation("Inviter")
-  householdInvitesReceived HouseholdInvite[] @relation("Invitee")
-  referralsAsReferrer      Referral[]        @relation("Referrer")
-  referralsAsReferred      Referral?         @relation("Referred")
-  notifications            Notification[]
-  transactionSplits        TransactionSplit[]
+  householdMembers           HouseholdMember[]
+  householdInvitesSent       HouseholdInvite[]   @relation("Inviter")
+  householdInvitesReceived   HouseholdInvite[]   @relation("Invitee")
+  householdJoinCodesCreated  HouseholdJoinCode[] @relation("JoinCodeCreator")
+  householdJoinCodesRedeemed HouseholdJoinCode[] @relation("JoinCodeRedeemer")
+  referralsAsReferrer        Referral[]          @relation("Referrer")
+  referralsAsReferred        Referral?           @relation("Referred")
+  notifications              Notification[]
+  transactionSplits          TransactionSplit[]
+  oauthGrants                OAuthGrant[]
 
   @@map("users")
 }
@@ -59,14 +73,17 @@ enum HouseholdRole {
 }
 
 model Household {
-  id        String   @id @default(uuid()) @db.Uuid
-  name      String
-  createdAt DateTime @default(now()) @map("created_at")
-  updatedAt DateTime @updatedAt @map("updated_at")
+  id                     String   @id @default(uuid()) @db.Uuid
+  name                   String
+  // Category names kept out of the month plan and its spending alerts (still real spending)
+  planExcludedCategories Json     @default("[]") @map("plan_excluded_categories")
+  createdAt              DateTime @default(now()) @map("created_at")
+  updatedAt              DateTime @updatedAt @map("updated_at")
 
   // Relations
   members               HouseholdMember[]
   invites               HouseholdInvite[]
+  joinCodes             HouseholdJoinCode[]
   accounts              Account[]
   categories            Category[]
   transactions          Transaction[]
@@ -78,14 +95,14 @@ model Household {
 }
 
 model HouseholdMember {
-  id          String        @id @default(uuid()) @db.Uuid
-  householdId String        @map("household_id") @db.Uuid
-  userId      String        @map("user_id") @db.Uuid
-  role        HouseholdRole @default(VIEWER)
-  allowPersonalAccountAccess Boolean @default(false) @map("allow_personal_account_access") // Allows other members to use this member's personal accounts in shared household transactions
-  sharedAccountIds Json?     @default("[]") @map("shared_account_ids") // Array of account IDs that this member has specifically chosen to share (overrides allowPersonalAccountAccess when provided)
-  createdAt   DateTime      @default(now()) @map("created_at")
-  updatedAt   DateTime      @updatedAt @map("updated_at")
+  id                         String        @id @default(uuid()) @db.Uuid
+  householdId                String        @map("household_id") @db.Uuid
+  userId                     String        @map("user_id") @db.Uuid
+  role                       HouseholdRole @default(VIEWER)
+  allowPersonalAccountAccess Boolean       @default(false) @map("allow_personal_account_access") // Allows other members to use this member's personal accounts in shared household transactions
+  sharedAccountIds           Json?         @default("[]") @map("shared_account_ids") // Array of account IDs that this member has specifically chosen to share (overrides allowPersonalAccountAccess when provided)
+  createdAt                  DateTime      @default(now()) @map("created_at")
+  updatedAt                  DateTime      @updatedAt @map("updated_at")
 
   // Relations
   household Household @relation(fields: [householdId], references: [id], onDelete: Cascade)
@@ -132,6 +149,28 @@ model HouseholdInvite {
   @@map("household_invites")
 }
 
+// Shareable join code (and link recta.app/join/<code>): whoever redeems it becomes a member
+// right away with the chosen role. Single use, short-lived, revocable by the owner.
+model HouseholdJoinCode {
+  id          String        @id @default(uuid()) @db.Uuid
+  householdId String        @map("household_id") @db.Uuid
+  createdById String        @map("created_by_id") @db.Uuid
+  code        String        @unique
+  role        HouseholdRole @default(VIEWER)
+  expiresAt   DateTime      @map("expires_at")
+  usedAt      DateTime?     @map("used_at")
+  usedById    String?       @map("used_by_id") @db.Uuid
+  revokedAt   DateTime?     @map("revoked_at")
+  createdAt   DateTime      @default(now()) @map("created_at")
+
+  household Household @relation(fields: [householdId], references: [id], onDelete: Cascade)
+  createdBy User      @relation("JoinCodeCreator", fields: [createdById], references: [id], onDelete: Cascade)
+  usedBy    User?     @relation("JoinCodeRedeemer", fields: [usedById], references: [id], onDelete: SetNull)
+
+  @@index([householdId])
+  @@map("household_join_codes")
+}
+
 // ============================================================================
 // FINANCIAL ENTITIES
 // ============================================================================
@@ -162,11 +201,16 @@ model Account {
   // Credit card specific fields
   creditLimit      Decimal?      @map("credit_limit") @db.Decimal(15, 2) // Limite total do cartão
   totalLimit       Decimal?      @map("total_limit") @db.Decimal(15, 2) // Limite total (creditLimit + allocatedBalance)
-  availableLimit   Decimal?      @map("available_limit") @db.Decimal(15, 2) // Limite disponível (totalLimit - dívida atual)
+  availableLimit   Decimal?      @map("available_limit") @db.Decimal(15, 2) // Limite disponível (totalLimit - dívida atual - limitAdjustment)
+  // Ajuste manual do valor usado do limite (fdbk #108): só entra no cálculo do disponível, nunca em
+  // fatura, dívida ou saldos. Positivo = o banco mostra menos disponível que o Recta calcula.
+  limitAdjustment  Decimal       @default(0) @map("limit_adjustment") @db.Decimal(15, 2)
   dueDay           Int?          @map("due_day") // Day of month (1-31) - vencimento da fatura
   closingDay       Int?          @map("closing_day") // Day of month (1-31) - fechamento da fatura
   bestDayOffset    Int?          @map("best_day_offset") // Dias antes do fechamento que definem o melhor dia para compra (default 10)
   linkedAccountId  String?       @map("linked_account_id") @db.Uuid // Conta bancária vinculada (para herdar cor)
+  // Fora do saldo total (fdbk #207): ex. reserva de emergência. Continua ativa e com saldo próprio.
+  excludeFromTotal Boolean       @default(false) @map("exclude_from_total")
   createdAt        DateTime      @default(now()) @map("created_at")
   updatedAt        DateTime      @updatedAt @map("updated_at")
 
@@ -279,6 +323,11 @@ model Transaction {
   attachmentUrl          String?         @map("attachment_url")
   // Split expense fields
   isSplit                Boolean         @default(false) @map("is_split") // Indica se a transação é dividida entre membros
+  // Idempotency key generated by the client (offline outbox); a retried create returns the existing row
+  clientId               String?         @map("client_id") @db.Uuid
+  // Invoice payment that flipped this purchase from unpaid to paid, so undo restores only those.
+  // A payment row carries its own id here to mark that it tags what it settles (older ones do not).
+  settledByPaymentId     String?         @map("settled_by_payment_id") @db.Uuid
   createdAt              DateTime        @default(now()) @map("created_at")
   updatedAt              DateTime        @updatedAt @map("updated_at")
 
@@ -289,20 +338,27 @@ model Transaction {
   toAccount            Account?              @relation("TransactionToAccount", fields: [toAccountId], references: [id], onDelete: SetNull)
   relatedAccount       Account?              @relation("TransactionRelatedAccount", fields: [relatedEntityId], references: [id], onDelete: SetNull)
   recurringTransaction RecurringTransaction? @relation(fields: [recurringTransactionId], references: [id], onDelete: SetNull)
-  splits                TransactionSplit[]    // Divisões da transação entre membros
+  splits               TransactionSplit[] // Divisões da transação entre membros
 
+  @@unique([householdId, clientId])
   // Indexes for common queries
-  @@index([householdId])
-  @@index([householdId, date])
+  // Matches the list order (date, createdAt, id, all DESC): the first page is an index range
+  // scan instead of sorting the whole household. Also serves householdId and date-range filters.
+  @@index([householdId, date(sort: Desc), createdAt(sort: Desc), id(sort: Desc)])
   @@index([householdId, categoryName])
   @@index([householdId, type])
-  @@index([accountId])
+  // Card history and invoice periods (account + date range)
+  @@index([accountId, date])
   @@index([fromAccountId])
   @@index([toAccountId])
   @@index([relatedEntityId])
   @@index([date])
   @@index([recurringTransactionId])
   @@index([installmentId])
+  // Not expressible here (partial index), created in 20260925000000_tune_indexes:
+  //   transactions_invoice_payment_idx ON (household_id, attachment_url text_pattern_ops)
+  //   WHERE attachment_url IS NOT NULL
+  // finds invoice payments by their `invoice_pay:<cardId>:` marker prefix.
   @@map("transactions")
 }
 
@@ -323,8 +379,9 @@ model Budget {
   // Relations
   household Household @relation(fields: [householdId], references: [id], onDelete: Cascade)
 
-  // One budget per category per household per month
-  @@unique([householdId, categoryName, month])
+  // One budget per category, type and month per household. Type is part of the key because the
+  // GENERAL pseudo-category is shared by the income and the expense budget of the same month.
+  @@unique([householdId, categoryName, month, type])
   @@index([householdId])
   @@index([householdId, month])
   @@map("budgets")
@@ -477,29 +534,112 @@ enum NotificationStatus {
 }
 
 model Notification {
-  id          String             @id @default(uuid()) @db.Uuid
-  userId      String             @map("user_id") @db.Uuid
-  type        NotificationType
-  status      NotificationStatus @default(UNREAD)
-  title       String
-  message     String
-  metadata    Json?              // Flexible data for different notification types (e.g., { inviteId, householdId, etc. })
-  deepLink    String?            @map("deep_link") // Deep link URL (e.g., /app/notifications/:id or /households/:id/invites/:inviteId)
-  readAt      DateTime?          @map("read_at")
-  archivedAt  DateTime?          @map("archived_at")
-  createdAt   DateTime           @default(now()) @map("created_at")
-  updatedAt   DateTime           @updatedAt @map("updated_at")
-  expiresAt   DateTime?          @map("expires_at") // Optional expiration (for invites, etc.)
+  id         String             @id @default(uuid()) @db.Uuid
+  userId     String             @map("user_id") @db.Uuid
+  type       NotificationType
+  status     NotificationStatus @default(UNREAD)
+  title      String
+  message    String
+  metadata   Json? // Flexible data for different notification types (e.g., { inviteId, householdId, etc. })
+  deepLink   String?            @map("deep_link") // Deep link URL (e.g., /app/notifications/:id or /households/:id/invites/:inviteId)
+  readAt     DateTime?          @map("read_at")
+  archivedAt DateTime?          @map("archived_at")
+  createdAt  DateTime           @default(now()) @map("created_at")
+  updatedAt  DateTime           @updatedAt @map("updated_at")
+  expiresAt  DateTime?          @map("expires_at") // Optional expiration (for invites, etc.)
 
   // Relations
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   // Indexes
-  @@index([userId])
+  @@index([userId, createdAt(sort: Desc)])
   @@index([userId, status])
   @@index([userId, type])
-  @@index([status])
-  @@index([type])
   @@index([createdAt])
   @@map("notifications")
+}
+
+// ============================================================================
+// OAUTH (remote MCP connections, EPIC-MCP)
+// ============================================================================
+// The backend is its own OAuth 2.1 authorization server for MCP clients (Claude, ChatGPT...).
+// Codes and tokens are opaque random strings: only their SHA-256 hash is stored.
+
+// A dynamically registered public client (RFC 7591). No secret: PKCE S256 is mandatory.
+model OAuthClient {
+  id           String    @id // random client_id
+  name         String    @db.VarChar(100)
+  redirectUris Json      @map("redirect_uris") // string[]
+  logoUri      String?   @map("logo_uri")
+  createdAt    DateTime  @default(now()) @map("created_at")
+  lastUsedAt   DateTime? @map("last_used_at")
+
+  grants OAuthGrant[]
+
+  @@map("oauth_clients")
+}
+
+// A user's consent for a client: the "connection" listed in Settings > Integrations.
+model OAuthGrant {
+  id         String    @id @default(uuid()) @db.Uuid
+  userId     String    @map("user_id") @db.Uuid
+  clientId   String    @map("client_id")
+  scope      String // space-separated: "read" or "read write"
+  createdAt  DateTime  @default(now()) @map("created_at")
+  lastUsedAt DateTime? @map("last_used_at")
+  revokedAt  DateTime? @map("revoked_at")
+  // Why the connection ended: user_disconnect | client_revoke | refresh_token_reuse.
+  revokedReason String? @map("revoked_reason")
+
+  user   User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  client OAuthClient  @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  codes  OAuthCode[]
+  tokens OAuthToken[]
+
+  @@index([userId, clientId])
+  @@map("oauth_grants")
+}
+
+// Authorization code: single use, 10 minutes.
+model OAuthCode {
+  id            String    @id @default(uuid()) @db.Uuid
+  codeHash      String    @unique @map("code_hash")
+  grantId       String    @map("grant_id") @db.Uuid
+  redirectUri   String    @map("redirect_uri")
+  codeChallenge String    @map("code_challenge")
+  scope         String
+  expiresAt     DateTime  @map("expires_at")
+  usedAt        DateTime? @map("used_at")
+  createdAt     DateTime  @default(now()) @map("created_at")
+
+  grant OAuthGrant @relation(fields: [grantId], references: [id], onDelete: Cascade)
+
+  @@index([grantId])
+  @@index([expiresAt])
+  @@map("oauth_codes")
+}
+
+enum OAuthTokenKind {
+  ACCESS
+  REFRESH
+}
+
+model OAuthToken {
+  id           String         @id @default(uuid()) @db.Uuid
+  tokenHash    String         @unique @map("token_hash")
+  grantId      String         @map("grant_id") @db.Uuid
+  kind         OAuthTokenKind
+  scope        String
+  expiresAt    DateTime       @map("expires_at")
+  revokedAt    DateTime?      @map("revoked_at")
+  // Refresh rotation: the refresh token that replaced this one (reuse of a replaced token
+  // revokes the whole grant).
+  replacedById String?        @map("replaced_by_id") @db.Uuid
+  createdAt    DateTime       @default(now()) @map("created_at")
+
+  grant OAuthGrant @relation(fields: [grantId], references: [id], onDelete: Cascade)
+
+  @@index([grantId])
+  @@index([expiresAt])
+  @@map("oauth_tokens")
 }

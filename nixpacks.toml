@@ -1,0 +1,4 @@
+# NODE_ENV=production makes a plain `npm ci` skip devDependencies, but the build
+# needs them (tsc, @types/*, prisma CLI). Install them regardless of NODE_ENV.
+[phases.install]
+cmds = ["npm ci --include=dev"]
