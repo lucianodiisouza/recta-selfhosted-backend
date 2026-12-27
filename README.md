@@ -67,7 +67,9 @@ Choose how users sign in via `AUTH_MODE`:
 - **`local`** (recommended for self-host) — no third-party auth. The backend issues and verifies its
   own JWTs for email/password login. Requires `AUTH_JWT_SECRET` (min 32 chars; generate with
   `openssl rand -base64 48`). Optional: `AUTH_TOKEN_TTL_HOURS` (default 720 = 30 days),
-  `AUTH_REQUIRE_EMAIL_VERIFICATION` (default `false`). No Firebase setup needed.
+  `AUTH_REQUIRE_EMAIL_VERIFICATION` (default `false`), and `AUTH_ALLOW_REGISTRATION`
+  (default `true`; set `false` after creating the owner account to close sign-ups).
+  No Firebase setup needed.
 - **`firebase`** (default) — Google/Apple/Email sign-in via Firebase. Provide credentials with one of
   the two options below. Optionally set the public `AUTH_FIREBASE_WEB_API_KEY` so `GET /auth/config`
   hands the client your web config.

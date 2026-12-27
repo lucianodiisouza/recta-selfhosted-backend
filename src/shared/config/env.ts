@@ -36,6 +36,9 @@ const envSchema = z.object({
   // Whether local-mode auth requires a verified email. Self-host often has no mail
   // sender, so this defaults to false (unverified users can sign in).
   AUTH_REQUIRE_EMAIL_VERIFICATION: booleanFromEnv(false),
+  // Whether POST /auth/register accepts new local accounts. Keep true only until the
+  // owner account exists, then set false to close sign-ups on a self-hosted deploy.
+  AUTH_ALLOW_REGISTRATION: booleanFromEnv(true),
   // Public web API key of the backend's own Firebase project, advertised to clients via
   // GET /auth/config so a self-hosted 'firebase' backend can hand the app its credentials.
   AUTH_FIREBASE_WEB_API_KEY: z.string().optional(),
