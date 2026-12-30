@@ -11,8 +11,7 @@ export function isOriginAllowed(
   // Requests without an Origin (mobile apps, curl, server-to-server) aren't subject to CORS
   if (!origin) return true;
 
-  if (!isProduction) return true;
-
+  // Exact operator-configured origins (self-hosted frontend on another origin).
   const allowedList = (allowedOrigins ?? '').split(',').map((o) => o.trim()).filter(Boolean);
   if (allowedList.includes(origin)) return true;
 
@@ -25,8 +24,13 @@ export function isOriginAllowed(
 
   const { protocol, hostname } = url;
 
-  // Local frontend dev against the deployed API (any port)
-  if ((protocol === 'http:' || protocol === 'https:') && (hostname === 'localhost' || hostname === '127.0.0.1')) {
+  // Localhost is a development convenience only; never trusted in production
+  // (any local process/page could otherwise call the deployed API credentialed).
+  if (
+    !isProduction &&
+    (protocol === 'http:' || protocol === 'https:') &&
+    (hostname === 'localhost' || hostname === '127.0.0.1')
+  ) {
     return true;
   }
 

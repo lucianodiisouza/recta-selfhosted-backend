@@ -47,14 +47,19 @@ const envSchema = z.object({
 
   // Server
   PORT: z.coerce.number().default(3000),
-  NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
+  // Fail-closed: an unset NODE_ENV on a deploy must not enable dev behavior
+  // (permissive CORS, debug logs, exposed error details). Set development explicitly locally.
+  NODE_ENV: z.enum(['development', 'production', 'test']).default('production'),
 
   // Rate limiting
   // Higher limits for development to avoid issues during development
   RATE_LIMIT_MAX: z.coerce.number().default(process.env.NODE_ENV === 'development' ? 500 : 100),
   RATE_LIMIT_WINDOW_MS: z.coerce.number().default(60000),
 
-  // Swagger Documentation (optional - if not set, Swagger is unprotected)
+  // Swagger documentation is opt-in and off by default. In production it also
+  // requires both basic-auth credentials (validated below); half a credential
+  // pair is a startup error, never silently unprotected docs.
+  SWAGGER_ENABLED: booleanFromEnv(false),
   SWAGGER_USERNAME: z.string().optional(),
   SWAGGER_PASSWORD: z.string().optional(),
 
@@ -108,6 +113,15 @@ function validateEnv() {
   if (env.AUTH_MODE === 'local' && !env.AUTH_JWT_SECRET) {
     console.error('❌ AUTH_MODE=local requires AUTH_JWT_SECRET (min 32 chars).');
     console.error('   Generate one, e.g.: openssl rand -base64 48');
+    process.exit(1);
+  }
+
+  if (Boolean(env.SWAGGER_USERNAME) !== Boolean(env.SWAGGER_PASSWORD)) {
+    console.error('❌ SWAGGER_USERNAME and SWAGGER_PASSWORD must be set together.');
+    process.exit(1);
+  }
+  if (env.SWAGGER_ENABLED && env.NODE_ENV === 'production' && !env.SWAGGER_USERNAME) {
+    console.error('❌ SWAGGER_ENABLED in production requires SWAGGER_USERNAME and SWAGGER_PASSWORD.');
     process.exit(1);
   }
 

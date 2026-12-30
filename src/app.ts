@@ -4,7 +4,7 @@ import cors from '@fastify/cors';
 import helmet from '@fastify/helmet';
 import rateLimit from '@fastify/rate-limit';
 import { rateLimitKey } from './shared/http/rate-limit-key.js';
-import { registerRequestLogging } from './shared/http/request-log.js';
+import { LOG_REDACT_PATHS, registerRequestLogging } from './shared/http/request-log.js';
 import { registerEmptyJsonBodyParser } from './shared/http/empty-json-body.js';
 import swagger from '@fastify/swagger';
 import swaggerUi from '@fastify/swagger-ui';
@@ -47,6 +47,8 @@ export async function buildApp(): Promise<FastifyInstance> {
   const app = Fastify({
     logger: {
       level: isProduction ? 'info' : 'debug',
+      // Credentials/tokens must never reach the logs, even inside error objects.
+      redact: { paths: [...LOG_REDACT_PATHS], censor: '[redacted]' },
       transport: isProduction
         ? undefined
         : {
@@ -119,7 +121,8 @@ export async function buildApp(): Promise<FastifyInstance> {
     encodings: ['br', 'gzip'],
   });
 
-  // Swagger/OpenAPI Documentation
+  // Swagger/OpenAPI documentation: opt-in only (SWAGGER_ENABLED), off by default.
+  if (env.SWAGGER_ENABLED) {
   await app.register(swagger, {
     openapi: {
       openapi: '3.0.0',
@@ -204,6 +207,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     },
     transformSpecificationClone: true,
   });
+  }
 
   // CORS
   // The app's own rules (recta.app origins, with credentials) everywhere, except the OAuth
@@ -270,7 +274,7 @@ export async function buildApp(): Promise<FastifyInstance> {
   app.addHook('onRequest', mcpAccessGuard);
 
   // Protect Swagger endpoints (UI and JSON spec) with basic auth if configured
-  if (env.SWAGGER_USERNAME && env.SWAGGER_PASSWORD) {
+  if (env.SWAGGER_ENABLED && env.SWAGGER_USERNAME && env.SWAGGER_PASSWORD) {
     app.addHook('onRequest', async (request, reply) => {
       // Protect all /docs/* routes
       if (request.url.startsWith('/docs')) {
@@ -298,8 +302,9 @@ export async function buildApp(): Promise<FastifyInstance> {
     return {
       name: 'Recta API',
       version: '1.0.0',
-      documentation: '/docs',
-      openApiSpec: '/docs/json',
+      ...(env.SWAGGER_ENABLED
+        ? { documentation: '/docs', openApiSpec: '/docs/json' }
+        : {}),
     };
   });
 
