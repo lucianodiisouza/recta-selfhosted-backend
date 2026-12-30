@@ -1,0 +1,10 @@
+.git
+.github
+node_modules
+dist
+.env
+.env.*
+!env.example
+*.log
+coverage
+firebase-service-account.json
