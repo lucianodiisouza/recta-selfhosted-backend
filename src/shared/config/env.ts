@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { parseTrustProxy } from '../http/trust-proxy.js';
 
 /**
  * Boolean env parser that treats "false"/"0"/"no"/"off"/"" as false. `z.coerce.boolean()`
@@ -53,6 +54,11 @@ const envSchema = z.object({
   // Higher limits for development to avoid issues during development
   RATE_LIMIT_MAX: z.coerce.number().default(process.env.NODE_ENV === 'development' ? 500 : 100),
   RATE_LIMIT_WINDOW_MS: z.coerce.number().default(60000),
+  // Which proxies may set X-Forwarded-For (request.ip / rate-limit bucket).
+  // Unset/false: trust nobody, use the socket address. A hop count (e.g. "1"
+  // behind one reverse proxy) or a comma-separated list of proxy IPs/CIDRs.
+  // Bare "true" (trust any XFF) is rejected at startup. See trust-proxy.ts.
+  TRUST_PROXY: z.string().optional(),
 
   // Swagger Documentation (optional - if not set, Swagger is unprotected)
   SWAGGER_USERNAME: z.string().optional(),
@@ -111,6 +117,14 @@ function validateEnv() {
     process.exit(1);
   }
 
+  // TRUST_PROXY must parse to a safe value; an arbitrary XFF must never be trusted.
+  try {
+    parseTrustProxy(env.TRUST_PROXY);
+  } catch (error) {
+    console.error(`❌ Invalid TRUST_PROXY: ${error instanceof Error ? error.message : String(error)}`);
+    process.exit(1);
+  }
+
   // Only validate Firebase in production or if explicitly required
   // In Railway, we want the server to start even if Firebase config is missing initially
   if (env.NODE_ENV === 'production' && env.AUTH_MODE === 'firebase') {
@@ -129,6 +143,9 @@ function validateEnv() {
 }
 
 export const env = validateEnv();
+
+/** Parsed TRUST_PROXY for Fastify's trustProxy option (validated in validateEnv). */
+export const trustProxy = parseTrustProxy(env.TRUST_PROXY);
 
 export const isProduction = env.NODE_ENV === 'production';
 export const isDevelopment = env.NODE_ENV === 'development';
