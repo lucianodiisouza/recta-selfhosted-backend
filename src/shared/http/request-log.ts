@@ -9,6 +9,30 @@ import type { FastifyInstance } from 'fastify';
  * (how many 2xx/4xx/5xx the app served) without one line per request.
  */
 
+/**
+ * Pino redact paths for the app logger: credentials and tokens must never reach
+ * the logs, including nested inside error/request objects.
+ */
+export const LOG_REDACT_PATHS: readonly string[] = [
+  'req.headers.authorization',
+  'req.headers.cookie',
+  'headers.authorization',
+  'headers.cookie',
+  'authorization',
+  'cookie',
+  'password',
+  'passwordHash',
+  'token',
+  'accessToken',
+  'refreshToken',
+  '*.password',
+  '*.passwordHash',
+  '*.token',
+  '*.accessToken',
+  '*.refreshToken',
+  '*.authorization',
+];
+
 /** Requests slower than this are logged even when they succeed. */
 export const SLOW_REQUEST_MS = 500;
 

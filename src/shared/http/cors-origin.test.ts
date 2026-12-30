@@ -14,9 +14,10 @@ test('allows recta.app and its subdomains over https', () => {
   }
 });
 
-test('allows localhost and 127.0.0.1 on any port', () => {
+test('localhost is development-only, never trusted in production', () => {
   for (const origin of ['http://localhost:5173', 'http://localhost', 'http://127.0.0.1:3000']) {
-    assert.equal(isOriginAllowed(origin, prod), true, origin);
+    assert.equal(isOriginAllowed(origin, prod), false, origin);
+    assert.equal(isOriginAllowed(origin, { isProduction: false }), true, origin);
   }
 });
 
@@ -41,8 +42,16 @@ test('rejects look-alike and unrelated origins in production', () => {
   }
 });
 
-test('allows any origin outside production', () => {
-  assert.equal(isOriginAllowed('https://evil.example.com', { isProduction: false }), true);
+test('outside production is still restricted (no allow-all)', () => {
+  assert.equal(isOriginAllowed('https://evil.example.com', { isProduction: false }), false);
+  assert.equal(isOriginAllowed('https://www.recta.app', { isProduction: false }), true);
+  assert.equal(
+    isOriginAllowed('https://partner.example.com', {
+      isProduction: false,
+      allowedOrigins: 'https://partner.example.com',
+    }),
+    true
+  );
 });
 
 test('public CORS paths: OAuth machine endpoints, discovery and /mcp only', () => {
