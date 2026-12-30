@@ -33,6 +33,32 @@ function hasRoleLevel(userRole: HouseholdRole, requiredRole: HouseholdRole): boo
   return ROLE_HIERARCHY[userRole] >= ROLE_HIERARCHY[requiredRole];
 }
 
+/** Every scalar user field except the credential hash — safe to return from the API. */
+export const safeUserSelect = {
+  id: true,
+  firebaseUid: true,
+  email: true,
+  createdAt: true,
+  updatedAt: true,
+  displayName: true,
+  isPremium: true,
+  onboardingCompleted: true,
+  onboardingRestartedAt: true,
+  theme: true,
+  baseCurrency: true,
+  locale: true,
+  country: true,
+  referralCode: true,
+  dashboardPreferences: true,
+  lastRecurringProcessedMonth: true,
+  lastRecurringProcessedAt: true,
+  preferencesUpdatedAt: true,
+  lastClientPlatform: true,
+  lastAppVersion: true,
+  lastAppBuild: true,
+  lastSeenAt: true,
+} satisfies Prisma.UserSelect;
+
 /**
  * Get user's database record from Firebase UID
  * Creates user if doesn't exist (for first login)
@@ -51,6 +77,7 @@ export async function getUserByFirebaseUid(firebaseUid: string, email: string, e
   // First, try to find user by firebaseUid
   let user = await prisma.user.findUnique({
     where: { firebaseUid },
+    select: safeUserSelect,
   });
 
   if (user) {
@@ -62,6 +89,7 @@ export async function getUserByFirebaseUid(firebaseUid: string, email: string, e
   // This can happen if Firebase UID changed or there's data inconsistency
   const existingUserByEmail = await prisma.user.findUnique({
     where: { email: trimmedEmail },
+    select: safeUserSelect,
   });
 
   if (existingUserByEmail) {
@@ -74,6 +102,7 @@ export async function getUserByFirebaseUid(firebaseUid: string, email: string, e
     user = await prisma.user.update({
       where: { id: existingUserByEmail.id },
       data: { firebaseUid },
+      select: safeUserSelect,
     });
     // The previous uid no longer maps to this row.
     forgetUserRef(user.id);
@@ -89,12 +118,13 @@ export async function getUserByFirebaseUid(firebaseUid: string, email: string, e
         firebaseUid,
         email: trimmedEmail,
       },
+      select: safeUserSelect,
     });
   } catch (error) {
     const raced =
       typeof error === 'object' && error !== null && (error as { code?: string }).code === 'P2002';
     if (!raced) throw error;
-    const winner = await prisma.user.findUnique({ where: { firebaseUid } });
+    const winner = await prisma.user.findUnique({ where: { firebaseUid }, select: safeUserSelect });
     if (!winner) throw error;
     user = winner;
   }
