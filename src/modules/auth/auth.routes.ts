@@ -10,7 +10,12 @@ import { processReferralCode } from '../users/referrals.service.js';
 import { prisma } from '../../shared/db/prisma.js';
 import { env } from '../../shared/config/env.js';
 import { hashPassword, verifyPassword, signJwt } from '../../shared/auth/local-auth.js';
-import { BadRequestError, ConflictError, UnauthorizedError } from '../../shared/errors/index.js';
+import {
+  BadRequestError,
+  ConflictError,
+  ForbiddenError,
+  UnauthorizedError,
+} from '../../shared/errors/index.js';
 
 export async function authRoutes(app: FastifyInstance) {
   registerAuthConfigRoute(app);
@@ -233,6 +238,7 @@ function registerAuthConfigRoute(app: FastifyInstance) {
             properties: {
               authMode: { type: 'string', enum: ['firebase', 'local'] },
               requiresEmailVerification: { type: 'boolean' },
+              registrationAllowed: { type: 'boolean' },
               firebase: {
                 type: 'object',
                 nullable: true,
@@ -256,6 +262,7 @@ function registerAuthConfigRoute(app: FastifyInstance) {
         authMode: env.AUTH_MODE,
         requiresEmailVerification:
           env.AUTH_MODE === 'local' ? env.AUTH_REQUIRE_EMAIL_VERIFICATION : true,
+        registrationAllowed: env.AUTH_MODE === 'local' && env.AUTH_ALLOW_REGISTRATION,
         ...(firebase ? { firebase } : {}),
       });
     }
@@ -272,6 +279,15 @@ const emailPattern = '^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$';
 function assertLocalMode() {
   if (env.AUTH_MODE !== 'local') {
     throw new BadRequestError('Local authentication is not enabled on this backend.');
+  }
+}
+
+/** Registration lock for self-hosted deploys: closed sign-ups reject before any DB work. */
+export function assertRegistrationAllowed(
+  allowRegistration: boolean = env.AUTH_ALLOW_REGISTRATION
+) {
+  if (!allowRegistration) {
+    throw new ForbiddenError('Registration is closed on this server.');
   }
 }
 
@@ -311,6 +327,7 @@ function registerLocalAuthRoutes(app: FastifyInstance) {
     },
     async (request, reply) => {
       assertLocalMode();
+      assertRegistrationAllowed();
       const { email, password, displayName } = request.body as {
         email: string;
         password: string;

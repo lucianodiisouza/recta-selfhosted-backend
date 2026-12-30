@@ -393,9 +393,13 @@ export async function startServer(): Promise<void> {
       }
 
       try {
-        console.log('🔧 Initializing Firebase...');
-        initializeFirebase();
-        console.log('✅ Firebase initialized');
+        if (env.AUTH_MODE === 'local') {
+          console.log('🔧 Local auth mode: skipping Firebase initialization');
+        } else {
+          console.log('🔧 Initializing Firebase...');
+          initializeFirebase();
+          console.log('✅ Firebase initialized');
+        }
       } catch (error) {
         console.error('⚠️  Firebase initialization failed:', error);
         // Don't exit - server can still respond to health checks
